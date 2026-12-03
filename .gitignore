@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.png
+odviewer_logs/
+alibi_logs/
+# site configs with local paths (config/example.toml shows every key)
+config/*.toml
+!config/example.toml
+!config/test_thredds*.toml
+# local runs, logs, profiles and launch scripts
+*.log
+*.prof
+[0-9]*.txt
+test_outputs/
+odv_*.sh
+run_*.sh

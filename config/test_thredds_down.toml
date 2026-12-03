@@ -1,0 +1,10 @@
+# Test: THREDDS not answering. The Norkyst URL does not exist, so every try fails;
+# expect "try 2 of 3", "try 3 of 3", then an exit with advice.
+# python alibi.py <input> --config config/test_thredds_down.toml
+
+[thredds]
+norkyst = "https://thredds.met.no/thredds/dodsC/does/not/exist"
+retry_waits_s = [0, 2, 2]
+
+[cache]
+dir = "~/.cache/alibi_test_down"

@@ -1,0 +1,6 @@
+# Test: Norkyst and TOPAZ5 grids from THREDDS (no local grid files), into their own cache
+# folder so the normal cache is untouched. Delete ~/.cache/alibi_test_thredds to download again.
+# python alibi.py <input> --config config/test_thredds.toml --grid norkyst --conc-period daily
+
+[cache]
+dir = "~/.cache/alibi_test_thredds"
