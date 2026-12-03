@@ -511,9 +511,12 @@ def sprite_markers(viewer, points_layer):
     layer = viewer.add_image(np.zeros((1, 1, 4), np.uint8), name=_SPRITE, rgb=True)
     viewer.layers.selection.active = points_layer  # clicks still pick particles
     sizes = {}
+    ref_zoom = [None]  # the zoom the size is for: the pictures grow and shrink with the map
 
     def _sized(px):
         if px not in sizes:  # resized and cut round, alpha 0 outside
+            if len(sizes) > 32:
+                sizes.clear()
             idx = (np.arange(px) * picture.shape[0] / px).astype(int)
             small = picture[idx][:, idx]
             yy, xx = np.mgrid[:px, :px] - (px - 1) / 2
@@ -529,7 +532,8 @@ def sprite_markers(viewer, points_layer):
         top_left = np.array(camera.center[-2:]) - np.array([h, w]) / 2 / camera.zoom
         image = np.zeros((h, w, 4), np.uint8)
         pts = np.asarray(points_layer.data)[:, -2:] if points_layer.visible else np.empty((0, 2))
-        px = size.value()
+        ref_zoom[0] = ref_zoom[0] or camera.zoom
+        px = int(np.clip(round(size.value() * camera.zoom / ref_zoom[0]), 2, 1024))
         screen = np.rint((pts - top_left) * camera.zoom).astype(int) - px // 2
         screen = screen[(screen[:, 0] > -px) & (screen[:, 0] < h) & (screen[:, 1] > -px) & (screen[:, 1] < w)]
         icon = _sized(px)
@@ -555,7 +559,7 @@ def sprite_markers(viewer, points_layer):
     row.addWidget(QLabel("size (px)"))
     size = QSpinBox()
     size.setRange(4, 128)
-    size.setValue(10)
+    size.setValue(20)
     size.valueChanged.connect(lambda _v: redraw())
     row.addWidget(size)
     viewer.window.add_dock_widget(panel, name=_SPRITE, area="left")
@@ -573,6 +577,10 @@ def sprite_markers(viewer, points_layer):
     _camera(viewer).events.center.connect(lambda *_: redraw())
     _camera(viewer).events.zoom.connect(lambda *_: redraw())
     points_layer.events.visible.connect(lambda *_: redraw())
+    # the dots under the pictures: transparent while the pictures are shown, still there for clicks
+    opacity = points_layer.opacity
+    layer.events.visible.connect(lambda *_: setattr(points_layer, "opacity", 0.0 if layer.visible else opacity))
+    points_layer.opacity = 0.0
     QTimer.singleShot(1600, redraw)
     log("sprites on")
     return layer
@@ -3000,7 +3008,8 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         "rows": np.empty(0, dtype=int), "t_index": 0,
         "selected_rows": np.empty(0, dtype=int),
         "focus_mode": None,  # None | "single" | "group" -- see set_selected
-        "hide_others": False,  # single mode: the other particles hidden instead of dimmed
+        "others": "normal",  # single mode: the other particles "normal", "dimmed" or "hidden"
+        "hide_others": False,  # others == "hidden"
         "path_rows": [], "start_rows": [],  # which row each path_layer/start_layer shape belongs to
         "color_by": None, "color_by_log": False, "color_by_colormap": "viridis",
         "color_by_range_cache": {},
@@ -3057,7 +3066,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         if mode is None or len(selected) == 0:
             return colors
         if mode == "single":
-            out = np.tile(UNSELECTED_RGBA, (n, 1))
+            out = np.tile(UNSELECTED_RGBA, (n, 1)) if state["others"] == "dimmed" else colors
             match = np.nonzero(np.isin(rows, selected))[0]
             out[match] = HIGHLIGHT_RGBA
             return out
@@ -3078,7 +3087,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         if mode is None or len(selected) == 0:
             return np.tile(base, (n, 1))
         if mode == "single":
-            out = np.tile(UNSELECTED_RGBA, (n, 1))
+            out = np.tile(UNSELECTED_RGBA if state["others"] == "dimmed" else base, (n, 1))
             match = np.nonzero(np.isin(rows, selected))[0]
             if len(match):
                 highlight = base.copy()
@@ -3112,7 +3121,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         mode = state["focus_mode"]
         selected = state["selected_rows"]
         if mode == "single" and len(selected) > 0:
-            sizes = np.full(n, base_size * UNSELECTED_SIZE_SCALE)
+            sizes = np.full(n, base_size * (UNSELECTED_SIZE_SCALE if state["others"] == "dimmed" else 1.0))
             match = np.nonzero(np.isin(rows, selected))[0]
             sizes[match] = base_size
             return sizes
@@ -3380,17 +3389,16 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         # the actual background fetch is what's gated.
         _request_neighbor_update()
 
-    def set_selected(rows, mode="single", label_of=None, hide_others=False):
+    def set_selected(rows, mode="single", label_of=None, others="normal"):
         """label_of: optional {row: start-marker label}, instead of the slow per-row pid lookup.
-        hide_others: single mode, the other particles hidden instead of dimmed (see others_hidden).
+        others: single mode, the other particles "normal" (as before the click), "dimmed" (small
+        black dots) or "hidden" (see set_selected.others).
 
         rows=None (or empty) deselects: normal rendering restored, path
         lines + start markers cleared.
 
-        mode="single" (default -- a normal particle click): every OTHER
-        active particle becomes a small, opaque black dot (see
-        _face_colors/_sizes) -- de-emphasized but still positionally
-        visible, not hidden.
+        mode="single" (default -- a normal particle click): the selected
+        particle highlighted, the others as set by `others`.
 
         mode="group" (shift+click cell ranking): every particle NOT in
         rows is removed from the rendered frame entirely (see
@@ -3407,7 +3415,8 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
             rows_arr = np.atleast_1d(np.asarray(rows, dtype=int))
         state["selected_rows"] = rows_arr
         state["focus_mode"] = mode if len(rows_arr) > 0 else None
-        state["hide_others"] = hide_others and mode == "single" and len(rows_arr) > 0
+        state["others"] = others if mode == "single" and len(rows_arr) > 0 else "normal"
+        state["hide_others"] = state["others"] == "hidden"
 
         if len(rows_arr) == 0:
             path_layer.data = []
@@ -3734,7 +3743,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
             neighbor_velocity_layer.data = np.empty((0, 2, 2))
         _neighbor_fetch_later()
 
-    set_selected.others_hidden = lambda: state["hide_others"]
+    set_selected.others = lambda: state["others"]
 
     def set_neighbor_arrows_enabled(enabled, radius=None):
         """Neighbour velocity panel callback (see main()): on/off, and the kernel radius"""
@@ -4243,9 +4252,9 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
             row = int(rows[local_index])
 
             selected = get_selected_rows()
-            # clicking the selected particle again: others dimmed -> others hidden -> all shown
-            if len(selected) == 1 and selected[0] == row and not set_selected.others_hidden():
-                set_selected(row, hide_others=True)
+            # clicking the selected particle again: others as they were -> dimmed -> hidden -> deselected
+            if len(selected) == 1 and selected[0] == row and set_selected.others() != "hidden":
+                set_selected(row, others={"normal": "dimmed", "dimmed": "hidden"}[set_selected.others()])
                 return
             if len(selected) == 1 and selected[0] == row:
                 set_selected(None)
