@@ -54,8 +54,8 @@ from a TOML file: `--config FILE`, else `$ALIBI_CONFIG`, else
 `~/.config/alibi/config.toml`. Without one, the built-in defaults need no
 local data: the Norkyst v3 and TOPAZ5 grids are downloaded once from met.no's THREDDS
 into `~/.cache/alibi/` (retried a few times if the server is asleep; the
-viewer exits with advice if it never answers), and the STEAM layer and skip's
-havtrykk/topaz5 grids are not available.
+viewer exits with advice if it never answers), and the options for special setups
+([docs/special_setups.md](docs/special_setups.md)) are not available.
 `config/example.toml` lists every setting with its default.
 
 For a site config used by everyone, link it once per user:
@@ -153,24 +153,10 @@ The **Filter** panel does the same live: a variable filter, a depth band, and
 "start from" (yellow) and "passing through" (magenta) boxes or polygons drawn with
 the mouse. "Show trajectories" draws the paths of the filtered particles.
 
-## Extras for skip runs
+## Options for special setups
 
-Some options only apply to runs made with skip, a ChemicalDrift driver. They read
-skip's own files (`run_meta.txt`, `pid_worker`, and modules from `data.skip_dir` in the
-config) and are off, or unavailable, unless those are there.
-
-| Flag | Meaning |
-|------|---------|
-| `--grid havtrykk` | skip's havtrykk concentration grid (also in `--extra-grids`) |
-| `--start-workers W [W ...]` | Only particles started by these workers (`pid_worker`); also in the Filter panel |
-| `--show-tile-partition` | The workers' tiles, from `run_meta.txt` |
-| `--show-hysteresis` | The TOPAZ–Norkyst switching bands of runs with `-norkyst_hysteresis` |
-| `--show-domain-outline` | The run's `-bounds` |
-| `--show-havtrykk-contour`, `--show-havtrykk-mask` | The Havtrykk domain |
-| `--show-steam`, `--steam-file` | STEAM ship emissions (`data.steam_file` in the config) |
-| `--edge-crop-cells N`, `--cell-assign` | `--grid norkyst`: treat N cells along the grid edge as land; how particles are put in cells |
-| `--show-total-mass`, `--show-total-mass-sea`, `--show-total-mass-land` | Mass per cell, all, on sea or on land cells |
-| `--show-arakawa-grid`, `--neighbor-radius` | Norkyst rho/u/v points and the velocity arrows around the selected particle |
+A few more options are for particular data sets and run setups; see
+[docs/special_setups.md](docs/special_setups.md).
 
 ## Precomputing on a server
 

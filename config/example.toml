@@ -6,14 +6,14 @@
 norkyst = ""                       # Norkyst v3 ROMS grid file (lon/lat/mask_rho/h); "" = download from thredds.norkyst
 topaz5 = ""                        # TOPAZ5 static grid (x, y, latitude, longitude, model_depth); "" = from thredds.topaz5
 havtrykk_depth = ""                # depth file of the havtrykk grid (needs data.skip_dir too)
-norkyst_interpolator_pickle = ""   # skip's lon/lat -> Norkyst index interpolator; "" = fitted here
+norkyst_interpolator_pickle = ""   # a fitted lon/lat -> Norkyst index interpolator; "" = fitted here
 
 [data]
 norkyst_his_dir = ""               # Norkyst history files <dir>/<year>/norkyst_800m_his.nc4_..., for the currents
-norkyst_daily_dir = ""             # Norkyst daily means <dir>/<year>/norkyst_800m_avg.nc4_<YYYYMMDD>12, for skip runs' currents
-topaz5_daily_dir = ""              # TOPAZ5 daily files <dir>/topaz5_phy_<YYYY-MM-DD>.nc (skip's mirror); "" = from thredds.topaz5
+norkyst_daily_dir = ""             # Norkyst daily means <dir>/<year>/norkyst_800m_avg.nc4_<YYYYMMDD>12, for the currents of runs that used daily means
+topaz5_daily_dir = ""              # TOPAZ5 daily files <dir>/topaz5_phy_<YYYY-MM-DD>.nc (a local mirror); "" = from thredds.topaz5
 steam_file = ""                    # STEAM SCRUB_W_OPEN emissions, for --show-steam
-skip_dir = ""                      # the skip code folder: havtrykk/topaz5 grids, skip's relative reader paths
+skip_dir = ""                      # the folder of the run scripts: havtrykk/topaz5 grids, the run's relative reader paths
 
 [thredds]
 norkyst = "https://thredds.met.no/thredds/dodsC/fou-hi/norkystv3_800m_m00_be"
