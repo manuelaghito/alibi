@@ -69,17 +69,6 @@ ln -s /path/to/site.toml ~/.config/alibi/config.toml
 
 Any OpenDrift output file works as it is (one row per particle).
 
-Runs split in time chunks and concatenated (skip's rebalanced runs) must use the
-"stitched" layout, one row per real particle for the whole run. The "compact" layout,
-which reuses trajectory slots between chunks, is rejected with a clear error (see
-`viewer_io.detect_layout`). skip writes `concatenated_stitched.nc` at the end of every
-run; for older runs, regenerate it with:
-
-```python
-from opendrift_utils import concatenate_outputs
-concatenate_outputs(simpath, pool_size, output_filename="concatenated_stitched.nc", stitch=True)
-```
-
 ## LADiM input
 
 Give a LADiM output file, a folder, or a quoted glob of files, and the run's ROMS grid
@@ -166,7 +155,7 @@ the mouse. "Show trajectories" draws the paths of the filtered particles.
 
 ## Extras for skip runs
 
-Some options only apply to runs made with skip, a tiled ChemicalDrift driver. They read
+Some options only apply to runs made with skip, a ChemicalDrift driver. They read
 skip's own files (`run_meta.txt`, `pid_worker`, and modules from `data.skip_dir` in the
 config) and are off, or unavailable, unless those are there.
 
@@ -174,7 +163,7 @@ config) and are off, or unavailable, unless those are there.
 |------|---------|
 | `--grid havtrykk` | skip's havtrykk concentration grid (also in `--extra-grids`) |
 | `--start-workers W [W ...]` | Only particles started by these workers (`pid_worker`); also in the Filter panel |
-| `--show-tile-partition` | The workers' tiles, from `run_meta.txt`; marked approximate for adaptive/STEAM tiling |
+| `--show-tile-partition` | The workers' tiles, from `run_meta.txt` |
 | `--show-hysteresis` | The TOPAZ–Norkyst switching bands of runs with `-norkyst_hysteresis` |
 | `--show-domain-outline` | The run's `-bounds` |
 | `--show-havtrykk-contour`, `--show-havtrykk-mask` | The Havtrykk domain |
@@ -182,22 +171,6 @@ config) and are off, or unavailable, unless those are there.
 | `--edge-crop-cells N`, `--cell-assign` | `--grid norkyst`: treat N cells along the grid edge as land; how particles are put in cells |
 | `--show-total-mass`, `--show-total-mass-sea`, `--show-total-mass-land` | Mass per cell, all, on sea or on land cells |
 | `--show-arakawa-grid`, `--neighbor-radius` | Norkyst rho/u/v points and the velocity arrows around the selected particle |
-
-### Worker tile partition
-
-Not built/added unless `--show-tile-partition` is passed -- **tile
-partition (workers)**, one labeled rectangle (`W0`, `W1`, ...) per worker, showing
-skip's own spatial tiling for rebalanced runs. Source: that run's own
-`run_meta.txt` (`tiles=NLATxNLON`, `bounds=...`), not the trajectory data,
-so it's visible even before any particle has reached a given tile. Not
-shown for classic (non-rebalanced) runs -- there's only one worker.
-
-This is the INITIAL/static grid (`skip_rebalance.make_tiles`), exact for
-the common case. If the run used `-adaptive_tiles`/`-steam_tiles`, the
-layer name is suffixed `[approximate: adaptive/steam tiling]` -- actual
-per-worker rectangles can drift from this starting layout as the run
-rebalances between chunks (`skip_rebalance.AdaptivePartition`), and this
-layer doesn't track that per-chunk.
 
 ## Precomputing on a server
 

@@ -1,16 +1,9 @@
 #!/usr/bin/env python3
 """alibi: interactive napari viewer for OpenDrift and LADiM particle-tracking output.
 
-Opens an OpenDrift output file (for runs concatenated from time chunks, the
-"stitched" layout: one NetCDF row = one real particle for the whole run) or
-LADiM output, and shows particle positions over time with play/rewind/zoom,
-a land backdrop, and a click-a-particle side panel plotting that particle's
-variables vs time.
-
-The default "compact" rebalance-mode concatenated.nc (trajectory slots
-reused between chunks) is rejected -- see viewer_io.detect_layout. Regenerate
-via opendrift_utils.concatenate_outputs(..., stitch=True) or skip_2023.py's
--concat_mode stitched flag.
+Opens an OpenDrift output file or LADiM output, and shows particle positions
+over time with play/rewind/zoom, a land backdrop, and a click-a-particle side
+panel plotting that particle's variables vs time.
 
 Time control is custom (a QSlider + Play/Stop), not napari's built-in dims
 player: an earlier version used a napari Tracks layer (which natively
@@ -1047,7 +1040,7 @@ def _load_steps(ds, every):
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("input", type=Path, help="Path to stitched/classic concatenated*.nc, "
+    p.add_argument("input", type=Path, help="OpenDrift output file, "
                                             "or a LADIM output file, folder, or quoted glob of files")
     p.add_argument("--conc-period",
                    choices=("none", "instantaneous", *PERIOD_MODES), default="none",
