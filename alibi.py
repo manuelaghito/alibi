@@ -7315,6 +7315,9 @@ def main():
         _cell_idx = list(viewer.layers).index(viewer.layers["selected cell"])
         viewer.layers.move(_cell_idx, len(viewer.layers))
 
+    # napari's console (>_ button): the loaded data, besides `viewer`
+    viewer.update_console({"ds": ds, "args": args, "selected_rows": get_selected_rows,
+                           "current_rows": get_current_rows})
     log(f"{ds.sizes['trajectory']} particles, {frames.n_time} timesteps. Entering napari.run()...")
     # After the event loop has started: napari restores its saved window geometry on show, and
     # some window managers ignore a maximize before the window is mapped.
