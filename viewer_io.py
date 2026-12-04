@@ -1331,6 +1331,36 @@ def _etopo_heights(lat0, lat1, lon0, lon1, stride):
     return lat[keep_i], lon[keep_j], values[keep_i][:, keep_j]
 
 
+def seafloor_depth_at(lon, lat) -> np.ndarray:
+    """Seafloor depth (m, positive down, 0 on land) at points: Norkyst's (nearest rho point) where they are
+    inside its grid, else ETOPO1; NaN where neither is available"""
+    from scipy.interpolate import RegularGridInterpolator
+    from scipy.spatial import cKDTree
+    lon, lat = np.asarray(lon, dtype=float), np.asarray(lat, dtype=float)
+    bounds = (float(lat.min()), float(lat.max()), float(lon.min()), float(lon.max()))
+    depth = np.full(lon.shape, np.nan)
+    coslat = np.cos(np.radians(np.mean(lat)))
+    try:
+        lat_g, lon_g, mask_g, h_g = (np.asarray(a) for a in _crop_native_grid(bounds, 0.05)[:4])
+        tree = cKDTree(np.column_stack([lon_g.ravel() * coslat, lat_g.ravel()]))
+        dist, idx = tree.query(np.column_stack([lon * coslat, lat]))
+        inside = dist < 0.02  # ~2 km: off the grid beyond that
+        depth[inside] = np.where(mask_g.ravel()[idx] > 0.5, h_g.ravel()[idx], 0.0)[inside]
+    except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
+        print(f"seafloor: no Norkyst depth ({err})", flush=True)
+    todo = np.isnan(depth)
+    if todo.any():
+        try:
+            e_lat, e_lon, height = _etopo_heights(bounds[0] - 0.05, bounds[1] + 0.05, bounds[2] - 0.05,
+                                                  bounds[3] + 0.05, 1)
+            heights = RegularGridInterpolator((e_lat, e_lon), height, bounds_error=False)(
+                np.column_stack([lat[todo], lon[todo]]))
+            depth[todo] = np.maximum(-heights, 0.0)
+        except Exception as err:
+            print(f"seafloor: no ETOPO1 depth ({err})", flush=True)
+    return depth
+
+
 def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float = 0.05, sea_grid=None,
                       outer_grid=None, coast=None):
     """Coarse land heights for the 3D view, from ETOPO1 every step_deg (downloaded once, kept in

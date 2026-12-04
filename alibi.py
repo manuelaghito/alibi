@@ -1277,7 +1277,8 @@ def parse_args():
                    help="3D view (napari's 2D/3D button): particles at their depth over Norkyst's "
                         "seafloor, depth exaggerated EXAG times (default: auto, the deep seafloor "
                         "a tenth of the particles' extent; adjustable in the 3D panel). Clicks, "
-                        "drawing and the other layers stay as in 2D, in the surface plane. Default: off.")
+                        "drawing and the other layers stay as in 2D, in the surface plane. Without "
+                        "--3d, it is built at the first press of napari's 2D/3D button instead of at start.")
     p.add_argument("--show-bathymetry", action="store_true",
                    help="Add a seafloor-depth backdrop layer (Norkyst's own "
                         "native grid bathymetry, --grid norkyst only; "
@@ -3305,8 +3306,8 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         # public set_view_slice() directly bypasses that visibility gate.
         points_layer.set_view_slice()
         points_layer.refresh()
-        if update_frame.after is not None:
-            update_frame.after(t_index)  # --3d: the same particles at their depth
+        for after in update_frame.after:
+            after(t_index)  # 3D view, transect: the same particles there
 
         # Single-select only (see this function's own docstring) -- track
         # that one particle's CURRENT position directly off frames.row_disp/
@@ -3858,7 +3859,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
     set_color_by.get_filter = lambda: state["filter"]
     set_color_by.value_range = lambda var: (frames.ensure_loaded(var), _color_by_range(var))[1]
 
-    update_frame.after = None  # called with t_index after each redraw (--3d)
+    update_frame.after = []  # each called with t_index after each redraw (3D view, transect)
     return (update_frame, set_selected, lambda: state["rows"], lambda: state["selected_rows"],
             refresh, set_color_by, lambda: state["t_index"],
             set_neighbor_arrows_enabled, _poll_neighbor_queue, on_zoom_settled, update_play_view)
@@ -5121,10 +5122,11 @@ LAND_3D_COLORS = [[0.93, 0.85, 0.55, 1.0], [0.72, 0.55, 0.30, 1.0], [0.45, 0.30,
 
 
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
-              get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst"):
+              get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
-    exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update."""
+    exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
+    view: the 2D (centre, zoom) to show again, when built after napari has already switched to 3D."""
     m_per_unit = 1 / COORD_SCALE_METERS if projection.transformer is not None else 111_000 / COORD_SCALE_LATLON
     frames.ensure_loaded("z")
     layers = []
@@ -5378,7 +5380,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     cam = _camera(viewer)
     cam.synced = True
     # and the same area again ourselves: adding the 3D layers (a new depth axis) still moved it
-    left_view = [None]
+    left_view = [view]
 
     def _view_before_switch(event=None):
         left_view[0] = (tuple(cam.center[-2:]), cam.zoom)
@@ -5429,6 +5431,286 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     viewer.dims.events.connect(_on_ndisplay)
     # colours changed without a frame change (Color by, selection)
     points_layer.events.face_color.connect(lambda event=None: update(get_current_t_index()))
+    _on_ndisplay()  # built after the switch to 3D: show it now
+    return update
+
+
+def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, get_current_t_index,
+                    add_dock, time_labels, name_species, conc_period, width_km=2.0):
+    """Transect panel: a line drawn on the map (a napari path; its points can be dragged) and, within a band
+    around it, the particles at their distance along the line and their depth, and their water concentration
+    (weight per m3 of water, this frame or the mean over the viewer's period), over the seafloor.
+    Returns update(t_index), called after each frame update."""
+    from matplotlib.colors import LogNorm
+    import pyproj
+    line_layer = list_when_used(viewer, keep_screen_width(viewer, napari.layers.Shapes(
+        name="transect", edge_color="cyan", face_color="transparent"), 2.0))
+    band_layer = list_when_used(viewer, napari.layers.Shapes(
+        name="transect band", edge_color=[0.0, 1.0, 1.0, 0.0], face_color=[0.0, 1.0, 1.0, 0.3],
+        blending="translucent_no_depth"), below="transect")
+    state = {"geom": None, "width": width_km * 1000.0, "layer_before": None, "conc_cache": None}
+    is_sediment = np.array([str(n).lower().startswith("sed") for n in name_species])
+    z_edges_all = np.asarray(viewer_io.DEFAULT_Z_EDGES, dtype=float)
+    period_t = (viewer_io.period_edges(frames.time, viewer_io.PERIOD_FREQ[conc_period]).values
+                .astype("datetime64[ns]") if conc_period in PERIOD_MODES else None)
+
+    panel = QWidget()
+    layout = QVBoxLayout(panel)
+    buttons = QHBoxLayout()
+    draw_btn = QPushButton("Draw transect")
+    draw_btn.setToolTip("Click the transect's points on the map, double-click the last one. Drag its points "
+                        "afterwards with the layer's vertex tool")
+    clear_btn = QPushButton("Clear")
+    buttons.addWidget(draw_btn)
+    buttons.addWidget(clear_btn)
+    layout.addLayout(buttons)
+    width_row = QHBoxLayout()
+    width_label = QLabel()
+    width_slider = QSlider(Qt.Horizontal)
+    width_slider.setRange(1, 200)  # 0.1 km steps
+    width_slider.setValue(int(round(width_km * 10)))
+    width_slider.setToolTip("Width of the band around the transect whose particles are shown")
+    width_row.addWidget(QLabel("band width"))
+    width_row.addWidget(width_slider)
+    width_row.addWidget(width_label)
+    layout.addLayout(width_row)
+    show_row = QHBoxLayout()
+    show_box = QComboBox()
+    show_box.addItems(["particles", "concentration", "both"])
+    show_box.setCurrentText("both")
+    conc_box = QComboBox()
+    conc_box.addItem("this frame")
+    if period_t is not None:
+        conc_box.addItem(f"{conc_period} mean")
+    conc_box.setToolTip("Water concentration of the frame shown, or its mean over the period shown "
+                        "(--conc-period)")
+    show_row.addWidget(QLabel("show"))
+    show_row.addWidget(show_box)
+    show_row.addWidget(QLabel("concentration"))
+    show_row.addWidget(conc_box)
+    layout.addLayout(show_row)
+    figure = Figure(figsize=(5, 3), layout="constrained")
+    canvas = FigureCanvasQTAgg(figure)
+    canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+    layout.addWidget(canvas)
+    dock = add_dock(panel, name="Transect", area="right", visible=False)
+
+    def _geometry():
+        """the transect in metres (azimuthal equidistant around it): vertices, cumulative distance, transformer"""
+        if not len(line_layer.data):
+            return None
+        v = np.asarray(line_layer.data[-1])[:, -2:]
+        lon, lat = from_display_xy(v[:, 0], v[:, 1], projection)
+        crs = pyproj.CRS(proj="aeqd", lat_0=float(np.mean(lat)), lon_0=float(np.mean(lon)), datum="WGS84")
+        to_m = pyproj.Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+        xy = np.column_stack(to_m.transform(lon, lat))
+        xy = xy[np.r_[True, np.hypot(*np.diff(xy, axis=0).T) > 0]]
+        if len(xy) < 2:
+            return None
+        cum = np.r_[0.0, np.cumsum(np.hypot(*np.diff(xy, axis=0).T))]
+        # the seafloor every ~1/400 of the length
+        s = np.linspace(0.0, cum[-1], 400)
+        sx, sy = np.interp(s, cum, xy[:, 0]), np.interp(s, cum, xy[:, 1])
+        s_lon, s_lat = to_m.transform(sx, sy, direction="INVERSE")
+        return {"xy": xy, "cum": cum, "to_m": to_m, "s": s, "seafloor": viewer_io.seafloor_depth_at(s_lon, s_lat)}
+
+    def _along(geom, px, py):
+        """distance along the transect and from it (m) of points; NaN beyond its two ends"""
+        xy, cum = geom["xy"], geom["cum"]
+        along = np.full(len(px), np.nan)
+        across = np.full(len(px), np.inf)
+        last = len(xy) - 2
+        for k in range(len(xy) - 1):
+            a, d = xy[k], xy[k + 1] - xy[k]
+            t = ((px - a[0]) * d[0] + (py - a[1]) * d[1]) / (d @ d)
+            off = ((t < 0) & (k > 0)) | ((t > 1) & (k < last))  # beyond an inner end: the next segment's
+            tc = np.clip(t, 0.0, 1.0)
+            dist = np.hypot(px - a[0] - tc * d[0], py - a[1] - tc * d[1])
+            better = (dist < across) & ~off & (t >= 0 if k == 0 else True) & (t <= 1 if k == last else True)
+            across[better] = dist[better]
+            along[better] = cum[k] + tc[better] * np.sqrt(d @ d)
+        return along, across
+
+    def _draw_band():
+        geom, half = state["geom"], state["width"] / 2
+        band_layer.data = []
+        if geom is None:
+            return
+        polys = []
+        for a, b in zip(geom["xy"][:-1], geom["xy"][1:]):
+            d = b - a
+            n = np.array([-d[1], d[0]]) / np.hypot(*d) * half
+            e = np.linspace(0.0, 1.0, 20)[:, None]
+            ring = np.vstack([a + n + e * d, b - n - e * d])
+            r_lon, r_lat = geom["to_m"].transform(ring[:, 0], ring[:, 1], direction="INVERSE")
+            polys.append(np.column_stack(to_display_xy(r_lon, r_lat, projection)))
+        band_layer.add_polygons(polys)
+
+    def _in_band(rows, t_index):
+        """(index into rows, distance along the transect in m) of the rows inside the band at t_index"""
+        geom = state["geom"]
+        lon, lat = frames.lon[rows, t_index], frames.lat[rows, t_index]
+        # a box around the band first, in degrees
+        g_lon, g_lat = geom["to_m"].transform(geom["xy"][:, 0], geom["xy"][:, 1], direction="INVERSE")
+        m_lat = state["width"] / 2 / 111_000 * 1.5
+        m_lon = m_lat / max(np.cos(np.radians(np.max(np.abs(g_lat)))), 0.05)
+        near = np.nonzero((lon >= np.min(g_lon) - m_lon) & (lon <= np.max(g_lon) + m_lon)
+                          & (lat >= np.min(g_lat) - m_lat) & (lat <= np.max(g_lat) + m_lat))[0]
+        if not len(near):
+            return near, np.empty(0)
+        px, py = geom["to_m"].transform(lon[near], lat[near])
+        along, across = _along(geom, np.asarray(px), np.asarray(py))
+        inside = np.isfinite(along) & (across <= state["width"] / 2)
+        return near[inside], along[inside]
+
+    def _conc_section(t_index):
+        """(distance edges km, depth edges m, water concentration (depth, distance)), weight per m3 of water;
+        the mean over the period of t_index with a period mean chosen"""
+        geom = state["geom"]
+        length = geom["cum"][-1]
+        x_edges = np.linspace(0.0, length, 101)
+        floor = np.interp(0.5 * (x_edges[:-1] + x_edges[1:]), geom["s"], np.nan_to_num(geom["seafloor"]))
+        deep = max(float(floor.max()), 1.0)
+        z_edges = z_edges_all[:np.searchsorted(z_edges_all, deep) + 1]
+        if period_t is not None and conc_box.currentIndex() == 1:
+            k = int(np.clip(np.searchsorted(period_t, frames.time[t_index], side="right") - 1, 0, len(period_t) - 2))
+            t_list = np.nonzero((frames.time >= period_t[k]) & (frames.time < period_t[k + 1]))[0]
+            label = f"{conc_period} mean"
+        else:
+            k, t_list, label = None, [t_index], "this frame"
+        key = (id(geom), state["width"], k if k is not None else ("frame", t_index))
+        if state["conc_cache"] is not None and state["conc_cache"][0] == key:
+            return state["conc_cache"][1]
+        frames.ensure_loaded("mass")
+        has_specie = frames.ensure_loaded("specie")
+        rows = np.nonzero(frames.row_mask)[0] if frames.row_mask is not None else np.arange(frames.lon.shape[0])
+        mass = np.zeros((len(z_edges) - 1, len(x_edges) - 1))
+        for t in t_list:
+            idx, along = _in_band(rows, t)
+            if not len(idx):
+                continue
+            r = rows[idx]
+            w = np.nan_to_num(np.asarray(frames.extra["mass"][r, t], dtype=float))
+            depth = -np.nan_to_num(np.asarray(frames.extra["z"][r, t], dtype=float)) if "z" in frames.extra \
+                else np.zeros(len(r))
+            water = np.ones(len(r), dtype=bool)
+            if has_specie and len(is_sediment):
+                sp = np.clip(np.nan_to_num(frames.extra["specie"][r, t]), 0, len(is_sediment) - 1).astype(int)
+                water = ~is_sediment[sp]
+            h, _, _ = np.histogram2d(np.clip(depth[water], 0, z_edges[-1] - 1e-3), along[water],
+                                     bins=(z_edges, x_edges), weights=w[water])
+            mass += h
+        mass /= max(len(t_list), 1)
+        # water volume of each cell: band width x cell length x the part of the layer above the seafloor
+        water_thick = np.clip(floor[None, :] - z_edges[:-1, None], 0.0, np.diff(z_edges)[:, None])
+        volume = state["width"] * np.diff(x_edges)[None, :] * water_thick
+        with np.errstate(divide="ignore", invalid="ignore"):
+            conc = np.where(volume > 0, mass / volume, np.nan)
+        out = (x_edges / 1000, z_edges, conc, label)
+        state["conc_cache"] = (key, out)
+        return out
+
+    def update(t_index=None):
+        if not dock.isVisible():
+            return
+        t_index = get_current_t_index() if t_index is None else t_index
+        geom = state["geom"]
+        figure.clear()
+        ax = figure.add_subplot()
+        ax.set_xlabel("distance along the transect (km)")
+        ax.set_ylabel("depth (m)")
+        if geom is None:
+            ax.set_title("Draw a transect on the map", fontsize=9)
+            canvas.draw_idle()
+            return
+        show = show_box.currentText()
+        title = [time_labels[t_index]]
+        if show in ("concentration", "both"):
+            x_km, z_edges, conc, label = _conc_section(t_index)
+            top = np.nanmax(conc) if np.isfinite(conc).any() else 0.0
+            if top > 0:
+                mesh = ax.pcolormesh(x_km, z_edges, np.where(conc > 0, conc, np.nan), cmap="YlOrRd",
+                                     norm=LogNorm(vmin=top / 1e4, vmax=top), zorder=1)
+                figure.colorbar(mesh, ax=ax, label=f"{WATER_CONCENTRATION_UNITS} ({label})", pad=0.01)
+            else:
+                title.append(f"no water concentration ({label})")
+        n_shown = 0
+        rows = np.asarray(get_current_rows())
+        if show in ("particles", "both") and len(rows):
+            idx, along = _in_band(rows, t_index)
+            if len(idx):
+                z = (np.asarray(frames.extra["z"][rows[idx], t_index], dtype=float) if "z" in frames.extra
+                     else np.zeros(len(idx)))
+                colors = np.asarray(points_layer.face_color)
+                if len(colors) == len(rows):
+                    colors = colors[idx].copy()
+                    # the map's plain particle colour (yellow) dark gray on the white plot; Color by kept
+                    base = np.asarray(_resolve_rgba(points_layer.current_face_color, (1.0, 1.0, 0.0, 1.0)))[:3]
+                    colors[np.all(np.isclose(colors[:, :3], base, atol=0.01), axis=1), :3] = 0.25
+                else:
+                    colors = "0.25"
+                ax.scatter(along / 1000, -np.nan_to_num(z), s=6, c=colors, edgecolors="none", zorder=3)
+                n_shown = len(idx)
+            title.append(f"{n_shown} particles")
+        s_km, floor = geom["s"] / 1000, geom["seafloor"]
+        deep = float(np.nanmax(floor)) if np.isfinite(floor).any() else 0.0
+        bottom = max(deep, float(ax.get_ylim()[1]) if n_shown else 0.0, 10.0) * 1.05
+        if np.isfinite(floor).any():
+            ax.fill_between(s_km, np.nan_to_num(floor, nan=0.0), bottom, color="0.55", zorder=2, linewidth=0)
+        for c in geom["cum"][1:-1] / 1000:
+            ax.axvline(c, color="0.7", linestyle=":", linewidth=0.8)
+        ax.set_xlim(0, geom["cum"][-1] / 1000)
+        ax.set_ylim(bottom, 0)
+        title.append(f"within {state['width'] / 2000:g} km")
+        ax.set_title(", ".join(title), fontsize=9)
+        canvas.draw_idle()
+
+    def _on_width(value):
+        state["width"] = value * 100.0
+        width_label.setText(f"{value / 10:g} km")
+        _draw_band()
+        update()
+
+    def _on_line_changed():
+        if getattr(line_layer, "_is_creating", False):
+            return
+        if line_layer.mode == "add_path":
+            line_layer.mode = "pan_zoom"
+            if state["layer_before"] is not None:
+                viewer.layers.selection.active = state["layer_before"]
+        if len(line_layer.data) > 1:  # one transect: the new one replaces the old
+            line_layer.selected_data = set(range(len(line_layer.data) - 1))
+            line_layer.remove_selected()
+            return  # its own data event comes back here
+        try:
+            frames.ensure_loaded("z")
+            state["geom"] = _geometry()
+        except Exception:
+            import traceback
+            log(f"transect failed:\n{traceback.format_exc()}")
+            state["geom"] = None
+        _draw_band()
+        update()
+
+    def _on_draw():
+        dock.setVisible(True)
+        list_when_used.now(line_layer)
+        if viewer.layers.selection.active is not line_layer:
+            state["layer_before"] = viewer.layers.selection.active
+        viewer.layers.selection.active = line_layer
+        line_layer.mode = "add_path"
+
+    def _on_clear():
+        line_layer.data = []
+
+    draw_btn.clicked.connect(_on_draw)
+    clear_btn.clicked.connect(_on_clear)
+    width_slider.valueChanged.connect(_on_width)
+    show_box.currentTextChanged.connect(lambda _text: update())
+    conc_box.currentIndexChanged.connect(lambda _i: update())
+    line_layer.events.data.connect(_debounce(_on_line_changed, delay_ms=200))
+    dock.visibilityChanged.connect(lambda visible: update() if visible else None)
+    _on_width(width_slider.value())
     return update
 
 
@@ -7036,10 +7318,42 @@ def main():
     _neighbor_poll_timer.timeout.connect(poll_neighbor_queue)
     _neighbor_poll_timer.start(100)
 
+    def _build_3d(view=None):
+        update_frame.after.append(_setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
+                                            get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
+                                            redraw=lambda: update_frame(get_current_t_index()), land=land,
+                                            view=view))
+    update_frame.after.append(_setup_transect(viewer, frames, projection, points_layer, get_current_rows,
+                                              get_current_t_index, add_dock, time_labels,
+                                              viewer_io.species_names(ds), args.conc_period))
     if args.three_d is not None:
-        update_frame.after = _setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
-                                       get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
-                                       redraw=lambda: update_frame(get_current_t_index()), land=land)
+        _build_3d()
+    else:
+        # without --3d: built at the first switch to 3D with napari's 2D/3D button
+        built = [False]
+
+        def _lazy_3d(event=None):
+            if built[0] or viewer.dims.ndisplay != 3:
+                return
+            built[0] = True
+            cam = _camera(viewer)
+            view = (tuple(cam.center[-2:]), cam.zoom)  # still the 2D view: connected first
+            if not frames.ensure_loaded("z"):
+                log("3D: no z in the output, the 3D view stays flat")
+                return
+            log("3D: building the 3D view")
+            viewer.status = "Building the 3D view..."
+
+            def _build():
+                try:
+                    _build_3d(view)
+                    viewer.status = "Ready"
+                except Exception:
+                    import traceback
+                    log(f"3D: building failed:\n{traceback.format_exc()}")
+                    viewer.status = "Building the 3D view failed, see the log"
+            QTimer.singleShot(50, _build)  # after napari's own switch, with the message drawn
+        viewer.dims.events.ndisplay.connect(_lazy_3d, position="first")
     time_control = TimeControl(frames.n_time, time_labels, on_frame_changed, on_stop=_on_play_stop)
     time_control_box[0] = time_control
     add_dock(time_control, name="Playback", area="left")

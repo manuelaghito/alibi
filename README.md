@@ -139,7 +139,7 @@ python alibi.py run.nc --start 2023-06-01 --end 2023-06-30 --output-step 6 --eve
 | `--land` | Land backdrop: `auto` (default), `gshhg`, `osm`, `model`, `norkyst`, `topaz5`; several = the first shown, the others as hidden layers |
 | `--coastline` | `gshhg` (default) or `osm` coastline data, for the land backdrop and the auto grid |
 | `--projection` | `auto` (default: equal-area centred on the particles), `latlon`, or any pyproj CRS, e.g. `EPSG:3575` |
-| `--3d [EXAG]` | 3D view (napari's 2D/3D button): particles at their depth, with land relief (ETOPO1, downloaded once) and, within Norkyst v3 and TOPAZ5, the seafloor; depth exaggerated EXAG times (default auto, adjustable in the 3D panel) |
+| `--3d [EXAG]` | 3D view (napari's 2D/3D button): particles at their depth, with land relief (ETOPO1, downloaded once) and, within Norkyst v3 and TOPAZ5, the seafloor; depth exaggerated EXAG times (default auto, adjustable in the 3D panel); without it, built at the first press of napari's 2D/3D button |
 | `--show-osm`, `--show-reader-coverage` | OSM coastline contour; outline of each reader's coverage |
 | `--show-bathymetry` | Seafloor depth (`--grid norkyst`) |
 
