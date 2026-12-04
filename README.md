@@ -4,11 +4,11 @@
 each one's alibi, where it was at every output time.
 
 Interactive napari viewer for particle-tracking output: OpenDrift (any model) and LADiM.
-Plays back particle positions over time (play/rewind/zoom), shows a land
-backdrop (Norkyst, with a TOPAZ fallback beyond Norkyst's own grid edge,
-plus an optional OpenStreetMap coastline contour for comparison), an
-optional water/sediment concentration overlay, and a click-a-particle side
-panel plotting that particle's lon/lat/z/mass/specie/status vs time.
+It plays back the particles over time, over land from GSHHG, OpenStreetMap or the run's
+own ocean model grid; computes concentration maps on that grid or a regular one; shows
+any particle's variables over time with a click, and which particles made a
+concentration hotspot with a Shift+click; filters particles by variable, depth and
+area; and shows the particles at their depth in 3D.
 
 ## Environment setup
 
@@ -26,26 +26,9 @@ Python 3.11 or newer. Optional: `shapely>=2.1` (land drawn as vector polygons in
 raster), `opendrift` (species names of ChemicalDrift runs that don't store them in the file),
 `psutil` (memory check on systems without `/proc/meminfo`).
 
-**Pin PySide6 to `6.7.3` explicitly** -- do not `pip install napari[pyside6]`
-or otherwise let pip pick "latest". Confirmed directly on this project: a
-fresh env that pulled PySide6 `6.12.0` caused a recurring native crash
-(`Fatal Python error: none_dealloc: deallocating None: bug likely caused by
-a refcount error in a C extension`, `Aborted (core dumped)`) under
-ordinary use (both fast scrubbing and plain, slowly-paced `Play`) -- a
-binding/ABI mismatch between that PySide6 release and napari
-0.9.2/vispy 0.17.0's Qt canvas code, not a bug in this repo's own code.
-Downgrading to `6.7.3` (a full clean reinstall of
-`pyside6`/`pyside6-essentials`/`pyside6-addons`/`shiboken6` together, not a
-partial upgrade-in-place) resolved it. If you ever need to change this
-pin, do a full clean reinstall of all four packages at the SAME version
-together, then sanity-check before running the viewer:
-
-```bash
-python -c "import PySide6.QtCore; print('QtCore OK', PySide6.QtCore.__version__)"
-```
-
-If that raises `qtpy.QtBindingsNotFoundError` or anything else, the Qt
-binding itself is broken -- fix that first; it is not a viewer bug.
+**Pin PySide6 to 6.7.3**: newer versions (e.g. 6.12) crash with napari 0.9
+(`none_dealloc ... Aborted`). To change it, reinstall `pyside6`, `pyside6-essentials`,
+`pyside6-addons` and `shiboken6` together at the same version.
 
 ## Configuration
 
@@ -153,35 +136,24 @@ The **Filter** panel does the same live: a variable filter, a depth band, and
 "start from" (yellow) and "passing through" (magenta) boxes or polygons drawn with
 the mouse. "Show trajectories" draws the paths of the filtered particles.
 
+## Mouse and keys
+
+| Action | Does |
+|--------|------|
+| Click a particle | Selects it: its path, and its variables over time in the Particle inspector |
+| Click it again | The other particles dimmed; again: hidden; again: deselected |
+| Click empty map | Deselects |
+| Shift+click a concentration cell | Ranks the particles that brought mass to it (Cell ranking panel) and shows them together |
+| Ctrl+Shift+click | The same, over the other time window (whole run / period shown) |
+| Click in an inspector plot | Jumps to that time |
+| Left / Right arrow | One output time back / forward; hold to play |
+| 3D panel's button, or napari's 2D/3D | Switches view; in 3D, drag turns, Shift+drag pans, the wheel zooms |
+| Filter panel | Draw "start from" and "passing through" boxes or polygons with the mouse |
+
 ## Options for special setups
 
 A few more options are for particular data sets and run setups; see
 [docs/special_setups.md](docs/special_setups.md).
-
-## Precomputing
-
-For long runs, the period concentration maps can be computed beforehand, in parallel,
-without the viewer; the viewer started with the same options on the same file then
-opens them at once:
-
-```bash
-python conc_stack.py run.nc --mode monthly --grid norkyst --workers 36 --config site.toml
-python export_conc_stack.py run.nc --mode monthly --grid norkyst --config site.toml   # to CF NetCDF
-python conc_snapshot.py run.nc --grid norkyst --config site.toml   # at one output time, e.g. the sediment at the end
-```
-
-The viewer's Concentration panel exports the maps it shows the same way.
-
-## Selected particle marker
-
-Clicking a single particle (not the shift+click cell-ranking group view)
-adds a red dot, "selected particle" (same style/size as the normal
-single-selection highlight), at that particle's CURRENT instantaneous
-position -- its own layer, separate
-from the main "particles" layer, so it stays visible even if that layer
-is toggled off in the layer list. Tracks the particle every frame
-(including through Play/scrubbing); clears on deselect or when switching
-to a group selection.
 
 ## Land layers
 
@@ -198,23 +170,8 @@ hidden layers to switch on in the layer list.
 
 ## Reader coverage outlines
 
-Not built/added unless `--show-reader-coverage` is passed, one outline
-per reader -- **reader coverage: norkyst/topaz4/topaz5/wind/spm/doc** --
-showing the
-real spatial extent of each forcing dataset *this specific run actually
-used*. Unfilled outlines (not a solid overlay) so they don't obscure
-particles/land underneath.
-
-Source: OpenDrift's own `readers` global attribute on the output NetCDF
-(`viewer_io.reader_source_list`) -- not a separate log file or run
-directory lookup, so this works identically regardless of the run
-directory's layout, and only ever shows readers the run actually had
-configured (a `-wind none` run simply won't have a wind outline to show).
-Norkyst/TOPAZ outlines trace the real grid perimeter, not a 4-corner box
--- required for TOPAZ specifically, since its polar-stereographic grid's
-index-corners can land in wildly different longitudes near the pole
-(confirmed: a naive 4-corner quadrilateral jumped between -172 and +81
-degrees), which a straight-line box would render as nonsense.
+`--show-reader-coverage` outlines the area of each forcing reader the run used, from the
+output's `readers` attribute.
 
 ## Concentration colorbar
 

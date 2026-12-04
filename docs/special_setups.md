@@ -23,5 +23,18 @@ paths), `grids.havtrykk_depth` and `data.steam_file`.
 | `--show-total-mass`, `--show-total-mass-sea`, `--show-total-mass-land` | Mass per cell, all, on sea or on land cells |
 | `--show-arakawa-grid`, `--neighbor-radius` | Norkyst rho/u/v points and the velocity arrows around the selected particle |
 
-`conc_stack.py`, `export_conc_stack.py` and `conc_snapshot.py` (see the README) accept the
-havtrykk grid too.
+## Precomputing
+
+For long runs, the period concentration maps can be computed beforehand, in parallel,
+without the viewer; the viewer started with the same options on the same file then
+opens them at once:
+
+```bash
+python conc_stack.py run.nc --mode monthly --grid norkyst --workers 36 --config site.toml
+python export_conc_stack.py run.nc --mode monthly --grid norkyst --config site.toml   # to CF NetCDF
+python conc_snapshot.py run.nc --grid norkyst --config site.toml   # at one output time, e.g. the sediment at the end
+```
+
+The viewer's Concentration panel exports the maps it shows the same way.
+
+These scripts work on the Norkyst v3, TOPAZ5 and havtrykk grids.
