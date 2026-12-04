@@ -153,6 +153,11 @@ the mouse. "Show trajectories" draws the paths of the filtered particles.
 | 3D panel's button, or napari's 2D/3D | Switches view; in 3D, drag turns, Shift+drag pans, the wheel zooms |
 | Filter panel | Draw "start from" and "passing through" boxes or polygons with the mouse |
 
+napari's console (the `>_` button) has, besides `viewer`: `ds`, the loaded dataset
+(dims `trajectory, time`); `args`, the options; `selected_rows()` and `current_rows()`, the
+rows in `ds` of the selected particles and of those drawn now. For example
+`ds.isel(trajectory=selected_rows()).to_dataframe()`.
+
 ## Options for special setups
 
 A few more options are for particular data sets and run setups; see
