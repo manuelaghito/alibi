@@ -2298,19 +2298,82 @@ class DepthFilterControl(QWidget):
         self.box.setChecked(False)
 
 
+class ViewControl(QWidget):
+    """One row of toggles for the ways to look at the run: the 3D view, the trajectories of the filtered
+    particles (at most N), and the Transect and Particle inspector panels. bind() connects each one."""
+
+    TIPS = {"3D": "Switch between the map and the 3D view: particles at their depth over the seafloor "
+                  "(as napari's 2D/3D button)",
+            "Trajectories": "The paths of the filtered particles (Filter panel), at most the number below",
+            "Transect": "The Transect panel: particles and concentration along a line drawn on the map",
+            "Inspector": "The Particle inspector: a clicked particle's variables over time"}
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        row = QHBoxLayout()
+        self.buttons = {}
+        for name, tip in self.TIPS.items():
+            btn = QPushButton(name)
+            btn.setCheckable(True)
+            btn.setEnabled(False)  # until bound
+            btn.setToolTip(tip)
+            btn.setMinimumWidth(0)
+            row.addWidget(btn)
+            self.buttons[name] = btn
+        layout.addLayout(row)
+        paths_row = QHBoxLayout()
+        paths_row.addWidget(QLabel("trajectories at most"))
+        self.max_paths = QSpinBox()
+        self.max_paths.setRange(1, 1_000_000)
+        self.max_paths.setSingleStep(1000)
+        self.max_paths.setGroupSeparatorShown(False)
+        self.max_paths.setValue(5000)
+        self.max_paths.setKeyboardTracking(False)  # +/- (or Enter after typing) redraws, once the clicks pause
+        self.max_paths.setToolTip("A random sample of the filtered particles when there are more")
+        paths_row.addWidget(self.max_paths)
+        paths_row.addStretch()
+        layout.addLayout(paths_row)
+        self.status = QLabel("")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+    def bind(self, name, set_on, is_on, changed=None, on_text=None):
+        """button `name` calls set_on(on) when pressed; changed: a signal/event connect function after which
+        the button follows is_on() (the view switched some other way); on_text: its label while on"""
+        btn = self.buttons[name]
+
+        def _label():
+            if on_text is not None:
+                btn.setText(on_text if btn.isChecked() else name)
+        btn.setEnabled(True)
+        btn.setChecked(bool(is_on()))
+        _label()
+        btn.toggled.connect(set_on)
+        btn.toggled.connect(lambda _on: _label())
+
+        def _follow(*_):
+            if btn.isChecked() != bool(is_on()):
+                btn.blockSignals(True)
+                btn.setChecked(bool(is_on()))
+                btn.blockSignals(False)
+                _label()
+        if changed is not None:
+            changed(_follow)
+
+
 class SeedFilterControl(QWidget):
     """Show only particles seeded by some workers and/or inside "seed" areas drawn with the mouse,
     and/or passing through "target" areas, set while the viewer runs. on_apply(workers) re-applies
     the filter (with the drawn areas) and returns the number of particles kept (None: all shown);
     on_draw(kind, mode) starts drawing a "rectangle" or "polygon" of kind "seed" or "target";
-    on_clear_areas(kind) removes that kind's areas; on_show_paths(n) draws the trajectories of at most n
-    of the shown particles (as shift+click does) and returns a status text; on_hide_paths() removes them."""
+    on_clear_areas(kind) removes that kind's areas."""
 
-    def __init__(self, on_apply, on_draw, on_clear_areas, on_show_paths, on_hide_paths, workers=None,
-                 has_workers=True, parent=None):
+    def __init__(self, on_apply, on_draw, on_clear_areas, workers=None, has_workers=True, parent=None):
         super().__init__(parent)
         self.on_apply = on_apply
         self.on_clear_areas = on_clear_areas
+        self.after_apply = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.workers_edit = QLineEdit(" ".join(map(str, workers or [])))
@@ -2344,34 +2407,6 @@ class SeedFilterControl(QWidget):
         btn_row.addWidget(self.apply_btn)
         btn_row.addWidget(self.clear_btn)
         layout.addLayout(btn_row)
-        traj_row = QHBoxLayout()
-        show_btn = QPushButton("Show trajectories")
-        show_btn.setCheckable(True)
-
-        def _toggle_paths(on):
-            if on:
-                self.status.setText(on_show_paths(self.max_paths.value()))
-            else:
-                on_hide_paths()
-        show_btn.toggled.connect(_toggle_paths)
-        self.max_paths = QSpinBox()
-        self.max_paths.setRange(1, 1_000_000)
-        self.max_paths.setSingleStep(1000)
-        self.max_paths.setGroupSeparatorShown(False)
-        self.max_paths.setMinimumWidth(90)
-        self.max_paths.setValue(5000)
-        self.max_paths.setToolTip("at most this many trajectories (random sample of the filtered particles)")
-        # +/- (or Enter after typing) redraws, once the clicks pause
-        self.max_paths.setKeyboardTracking(False)
-        self._show_timer = QTimer(self)
-        self._show_timer.setSingleShot(True)
-        self._show_timer.setInterval(300)
-        self._show_timer.timeout.connect(lambda: show_btn.isChecked() and _toggle_paths(True))
-        self.max_paths.valueChanged.connect(lambda _value: self._show_timer.start())
-        traj_row.addWidget(show_btn)
-        traj_row.addWidget(QLabel("max"))
-        traj_row.addWidget(self.max_paths)
-        layout.addLayout(traj_row)
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -2396,6 +2431,8 @@ class SeedFilterControl(QWidget):
             self.status.setText(str(err))
             return
         self.status.setText("all particles" if n is None else f"{n} particles shown")
+        if self.after_apply is not None:
+            self.after_apply()
 
 
 CELL_RANK_TOP_N = 20
@@ -5187,13 +5224,6 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
 
     panel = QWidget()
     row_layout = QHBoxLayout(panel)
-    view_btn = QPushButton("2D" if viewer.dims.ndisplay == 3 else "3D")
-    view_btn.setCheckable(True)
-    view_btn.setChecked(viewer.dims.ndisplay == 3)
-    view_btn.setToolTip("Switch between the 2D map and the 3D view (as napari's 2D/3D button)")
-    view_btn.toggled.connect(lambda on: setattr(viewer.dims, "ndisplay", 3 if on else 2))
-    view_btn.toggled.connect(lambda on: view_btn.setText("2D" if on else "3D"))
-    row_layout.addWidget(view_btn)
     row_layout.addWidget(QLabel("vertical exaggeration"))
     box = QDoubleSpinBox()
     box.setRange(1, 100_000)
@@ -5302,11 +5332,6 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
 
     def _on_ndisplay(event=None):
         on = viewer.dims.ndisplay == 3
-        if view_btn.isChecked() != on:
-            view_btn.blockSignals(True)
-            view_btn.setChecked(on)
-            view_btn.setText("2D" if on else "3D")
-            view_btn.blockSignals(False)
         if on == shown_3d[0]:
             return
         shown_3d[0] = on
@@ -5884,6 +5909,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     conc_box.currentIndexChanged.connect(lambda _i: update())
     line_layer.events.data.connect(_debounce(_on_line_changed, delay_ms=200))
     dock.visibilityChanged.connect(lambda visible: update() if visible else None)
+    update.dock = dock
     return update
 
 
@@ -7037,6 +7063,8 @@ def main():
     )
     inspector = ParticleInspectorWidget(available_vars, viewer_io.TIMESERIES_VARS,
                                          velocity_panel_enabled=_velocity_panel_enabled)
+    view_control = ViewControl()
+    add_dock(view_control, name="View", area="left")
     inspector_dock = add_dock(inspector, name="Particle inspector", area="right")
     # Hidden until a particle or concentration cell is actually selected
     # (clear()/update_particle()/update_particle_group() toggle this from
@@ -7497,11 +7525,15 @@ def main():
                                             get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
                                             redraw=lambda: update_frame(get_current_t_index()), land=land,
                                             view=view))
-    update_frame.after.append(_setup_transect(viewer, frames, projection, points_layer, get_current_rows,
-                                              get_current_t_index, add_dock, time_labels,
-                                              viewer_io.species_names(ds), args.conc_period,
-                                              lambda: (frames.row_mask, set_color_by.get_filter(),
-                                                       set_color_by.get_depth())))
+    update_transect = _setup_transect(viewer, frames, projection, points_layer, get_current_rows,
+                                      get_current_t_index, add_dock, time_labels, viewer_io.species_names(ds),
+                                      args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter(),
+                                                                 set_color_by.get_depth()))
+    update_frame.after.append(update_transect)
+    for _name, _dock in (("Transect", update_transect.dock), ("Inspector", inspector_dock)):
+        view_control.bind(_name, _dock.setVisible, _dock.isVisible, _dock.visibilityChanged.connect)
+    view_control.bind("3D", lambda on: setattr(viewer.dims, "ndisplay", 3 if on else 2),
+                      lambda: viewer.dims.ndisplay == 3, viewer.dims.events.ndisplay.connect, on_text="2D")
     if args.three_d is not None:
         _build_3d()
     else:
@@ -7774,9 +7806,28 @@ def main():
         many_paths_layer.data = np.empty((0, 2, 2))
         set_selected(None)
 
-    seed_filter_control = SeedFilterControl(_on_seed_filter, _on_draw, _on_clear_areas, _on_show_paths,
-                                            _on_hide_paths, workers=args.start_workers,
-                                            has_workers="pid_worker" in ds.variables)
+    seed_filter_control = SeedFilterControl(_on_seed_filter, _on_draw, _on_clear_areas,
+                                            workers=args.start_workers, has_workers="pid_worker" in ds.variables)
+    paths_btn = view_control.buttons["Trajectories"]
+
+    def _set_paths(on):
+        if on:
+            view_control.status.setText(_on_show_paths(view_control.max_paths.value()))
+        else:
+            _on_hide_paths()
+            view_control.status.setText("")
+    view_control.bind("Trajectories", _set_paths, paths_btn.isChecked)
+    _redraw_paths = _debounce(lambda: paths_btn.isChecked() and _set_paths(True), delay_ms=300)
+    view_control.max_paths.valueChanged.connect(lambda _value: _redraw_paths())
+    seed_filter_control.after_apply = _redraw_paths  # the paths follow the filter
+
+    def _paths_in_3d(event=None):  # the 3D view draws no trajectories: the button waits for the map
+        in_3d = viewer.dims.ndisplay == 3
+        paths_btn.setEnabled(not in_3d)
+        paths_btn.setToolTip("Trajectories are drawn on the map only (2D)" if in_3d
+                             else ViewControl.TIPS["Trajectories"])
+    viewer.dims.events.ndisplay.connect(_paths_in_3d)
+    _paths_in_3d()
     # one Filter panel: the variable filter above the start / passing one, one Apply / Clear all
     seed_filter_control.apply_btn.clicked.connect(filter_by_control.apply)
     seed_filter_control.clear_btn.clicked.connect(filter_by_control.clear)
