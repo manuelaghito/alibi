@@ -1041,7 +1041,8 @@ def _load_steps(ds, every):
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("input", type=Path, help="OpenDrift output file, "
-                                            "a folder or quoted glob of them, or the same of LADIM output")
+                                            "a folder or quoted glob of them, or the same of LADIM output, or Parcels output "
+                                            "(.parquet, .zarr)")
     p.add_argument("--conc-period",
                    choices=("none", "instantaneous", *PERIOD_MODES), default="none",
                    help="Concentration map: 'none' (default) shows only the particles; "
@@ -5484,7 +5485,12 @@ def main():
             "fully consistent projected view.")
 
     import ladim_io
-    if ladim_io.ladim_files(args.input):
+    import parcels_io
+    if parcels_io.parcels_path(args.input):
+        ds = parcels_io.open_parcels(args.input, step_hours=args.output_step, every=args.every,
+                                     start=args.start, end=args.end)
+        args.subset_key = {"subset": (args.start, args.end, args.output_step, args.every, str(args.input))}
+    elif ladim_io.ladim_files(args.input):
         ds = ladim_io.open_ladim(args.input, step_hours=args.output_step or 1, every=args.every,
                                  grid_file=args.grid_file, start=args.start, end=args.end)
         args.subset_key = {"subset": (args.start, args.end, args.output_step, args.every, args.grid_file,

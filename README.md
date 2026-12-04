@@ -24,7 +24,8 @@ python alibi.py /path/to/opendrift_output.nc
 
 Python 3.11 or newer. Optional: `shapely>=2.1` (land drawn as vector polygons instead of a
 raster), `opendrift` (species names of ChemicalDrift runs that don't store them in the file),
-`psutil` (memory check on systems without `/proc/meminfo`).
+`psutil` (memory check on systems without `/proc/meminfo`), `pyarrow` and `zarr` (Parcels
+output, see below).
 
 **Pin PySide6 to 6.7.3**: newer versions (e.g. 6.12) crash with napari 0.9
 (`none_dealloc ... Aborted`). To change it, reinstall `pyside6`, `pyside6-essentials`,
@@ -54,6 +55,15 @@ Any OpenDrift output file works as it is (one row per particle). Several files, 
 folder or a quoted glob (`"out/run_*.nc"`), open as one: chunks of one run (each file
 carrying on the particles of the one before) are joined in time, separate runs are shown
 together as separate particles.
+
+## Parcels input
+
+Parcels 4 output (`.parquet`) or Parcels 2-3 output (`.zarr`, or NetCDF), with the land
+from GSHHG/OSM and concentration maps on a regular grid:
+
+```bash
+python alibi.py /path/to/output.parquet
+```
 
 ## LADiM input
 
