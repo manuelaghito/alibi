@@ -51,7 +51,7 @@ from qtpy.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer  # noqa: E402
 from qtpy.QtWidgets import (  # noqa: E402
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QPushButton, QDoubleSpinBox, QComboBox,
     QCheckBox, QListWidget, QSizePolicy, QApplication, QLineEdit, QSpinBox,
-    QMessageBox, QProgressBar, QFileDialog, QGridLayout,
+    QMessageBox, QProgressBar, QFileDialog, QGridLayout, QAbstractSpinBox,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
@@ -3857,6 +3857,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
 
     set_color_by.set_depth = set_depth
     set_color_by.get_filter = lambda: state["filter"]
+    set_color_by.get_depth = lambda: state["depth"]
     set_color_by.value_range = lambda var: (frames.ensure_loaded(var), _color_by_range(var))[1]
 
     update_frame.after = []  # each called with t_index after each redraw (3D view, transect)
@@ -5435,8 +5436,52 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     return update
 
 
+class _StepBox(QWidget):
+    """[-] value [+]: a click steps by `step`, quick clicks (within 0.4 s of the last) by `fast`, to a multiple
+    of it; the value can also be typed. on_change(value) is called once the clicking or typing stops."""
+
+    def __init__(self, value, *, step, fast, lo, hi, decimals=0, suffix="", tooltip="", on_change):
+        super().__init__()
+        self.step, self.fast, self._last = step, fast, 0.0
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(2)
+        self.box = QDoubleSpinBox()
+        self.box.setDecimals(decimals)
+        self.box.setRange(lo, hi)
+        self.box.setSuffix(suffix)
+        self.box.setValue(value)
+        self.box.setButtonSymbols(QAbstractSpinBox.NoButtons)
+        self.box.setKeyboardTracking(False)  # typed values count on Enter or leaving the box
+        self.box.setToolTip(tooltip)
+        self.box.setFixedWidth(72)
+        self.box.setAlignment(Qt.AlignRight)
+        for sign, text in ((-1, "-"), (1, "+")):
+            btn = QPushButton(text)
+            btn.setFixedWidth(26)
+            btn.setToolTip(f"{tooltip}: a click {'-' if sign < 0 else '+'}{step:g}, quick clicks "
+                           f"{'-' if sign < 0 else '+'}{fast:g}")
+            btn.clicked.connect(lambda _checked=False, sg=sign: self._click(sg))
+            row.addWidget(btn)
+            if sign < 0:
+                row.addWidget(self.box)
+        settled = _debounce(lambda: on_change(self.box.value()), delay_ms=400)
+        self.box.valueChanged.connect(lambda _v: settled())
+
+    def _click(self, sign):
+        now = time.monotonic()
+        value = self.box.value()
+        if now - self._last < 0.4:
+            value = (np.floor(value / self.fast + 1e-9) + 1) * self.fast if sign > 0 \
+                else (np.ceil(value / self.fast - 1e-9) - 1) * self.fast
+        else:
+            value += sign * self.step
+        self._last = now
+        self.box.setValue(value)
+
+
 def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, get_current_t_index,
-                    add_dock, time_labels, name_species, conc_period, width_km=2.0):
+                    add_dock, time_labels, name_species, conc_period, get_filters, width_km=2.0):
     """Transect panel: a line drawn on the map (a napari path; its points can be dragged) and, within a band
     around it, the particles at their distance along the line and their depth, and their water concentration
     (weight per m3 of water, this frame or the mean over the viewer's period), over the seafloor.
@@ -5448,11 +5493,12 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     band_layer = list_when_used(viewer, napari.layers.Shapes(
         name="transect band", edge_color=[0.0, 1.0, 1.0, 0.0], face_color=[0.0, 1.0, 1.0, 0.3],
         blending="translucent_no_depth"), below="transect")
-    state = {"geom": None, "width": width_km * 1000.0, "layer_before": None, "conc_cache": None}
+    state = {"geom": None, "width": width_km * 1000.0, "layer_before": None, "conc_cache": None, "new": False}
     is_sediment = np.array([str(n).lower().startswith("sed") for n in name_species])
-    z_edges_all = np.asarray(viewer_io.DEFAULT_Z_EDGES, dtype=float)
-    period_t = (viewer_io.period_edges(frames.time, viewer_io.PERIOD_FREQ[conc_period]).values
-                .astype("datetime64[ns]") if conc_period in PERIOD_MODES else None)
+    cells = {"along": 20, "depth": 20}  # concentration cells along the transect and from surface to seafloor
+    # this frame, or the mean over the period (of --conc-period first) that the frame is in
+    periods = list(dict.fromkeys([p for p in (conc_period, "daily", "weekly", "monthly") if p in PERIOD_MODES]))
+    period_edges = {}
 
     panel = QWidget()
     layout = QVBoxLayout(panel)
@@ -5463,32 +5509,51 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     clear_btn = QPushButton("Clear")
     buttons.addWidget(draw_btn)
     buttons.addWidget(clear_btn)
+    save_btn, load_btn = QPushButton("Save"), QPushButton("Load")
+    save_btn.setToolTip("Save the transect (line, band width, cells) as GeoJSON")
+    load_btn.setToolTip("Load a transect saved with Save (or any GeoJSON line)")
+    buttons.addWidget(save_btn)
+    buttons.addWidget(load_btn)
+    buttons.addStretch()
     layout.addLayout(buttons)
-    width_row = QHBoxLayout()
-    width_label = QLabel()
-    width_slider = QSlider(Qt.Horizontal)
-    width_slider.setRange(1, 200)  # 0.1 km steps
-    width_slider.setValue(int(round(width_km * 10)))
-    width_slider.setToolTip("Width of the band around the transect whose particles are shown")
-    width_row.addWidget(QLabel("band width"))
-    width_row.addWidget(width_slider)
-    width_row.addWidget(width_label)
-    layout.addLayout(width_row)
-    show_row = QHBoxLayout()
+    # a form: the settings' names on the left, their controls lined up on the right
+    form = QGridLayout()
+    form.setColumnStretch(2, 1)
     show_box = QComboBox()
     show_box.addItems(["particles", "concentration", "both"])
     show_box.setCurrentText("both")
     conc_box = QComboBox()
-    conc_box.addItem("this frame")
-    if period_t is not None:
-        conc_box.addItem(f"{conc_period} mean")
-    conc_box.setToolTip("Water concentration of the frame shown, or its mean over the period shown "
-                        "(--conc-period)")
-    show_row.addWidget(QLabel("show"))
-    show_row.addWidget(show_box)
-    show_row.addWidget(QLabel("concentration"))
-    show_row.addWidget(conc_box)
-    layout.addLayout(show_row)
+    conc_box.addItems(["this frame"] + [f"{p} mean" for p in periods])
+    conc_box.setToolTip("Water concentration of the frame shown, or its mean over the period the frame is in")
+    width_box = _StepBox(width_km, step=0.1, fast=1.0, lo=0.1, hi=50.0, decimals=1, suffix=" km",
+                         tooltip="Width of the band around the transect (a new one: 5 % of its length)",
+                         on_change=lambda v: _on_width(v))
+    filtered_btn = QPushButton("filtered particles")
+    filtered_btn.setCheckable(True)
+    filtered_btn.setChecked(True)
+    filtered_btn.setToolTip("Only the particles that pass the filters (Filter panel: areas, variable, depth), "
+                            "as on the map, or all of them; the others then light gray")
+    filtered_btn.toggled.connect(lambda on: (filtered_btn.setText("filtered particles" if on else "all particles"),
+                                             update()))
+    cell_boxes = {
+        "along": _StepBox(cells["along"], step=1, fast=5, lo=2, hi=500,
+                          tooltip="Concentration cells along the transect", on_change=lambda v: _on_cells("along", v)),
+        "depth": _StepBox(cells["depth"], step=1, fast=5, lo=2, hi=500,
+                          tooltip="Concentration cells from the surface to the seafloor",
+                          on_change=lambda v: _on_cells("depth", v)),
+    }
+    controls = [
+        ("show", show_box),
+        ("particles", filtered_btn),
+        ("concentration", conc_box),
+        ("band width", width_box),
+        ("cells along", cell_boxes["along"]),
+        ("cells in depth", cell_boxes["depth"]),
+    ]
+    for i, (name, widget) in enumerate(controls):
+        form.addWidget(QLabel(name), i, 0)
+        form.addWidget(widget, i, 1)
+    layout.addLayout(form)
     figure = Figure(figsize=(5, 3), layout="constrained")
     canvas = FigureCanvasQTAgg(figure)
     canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -5563,33 +5628,59 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         inside = np.isfinite(along) & (across <= state["width"] / 2)
         return near[inside], along[inside]
 
+    def _filters_active():
+        row_mask, var_filter, depth = get_filters()
+        return row_mask is not None or var_filter is not None or depth is not None
+
+    def _rows_at(t_index, rows):
+        """rows (of the given ones) that pass the variable and depth filters at t_index"""
+        _, var_filter, depth = get_filters()
+        keep = np.ones(len(rows), dtype=bool)
+        if var_filter is not None:
+            frames.ensure_loaded(var_filter[0])
+            keep &= viewer_io.value_filter_mask(frames.extra[var_filter[0]][rows, t_index], var_filter[1])
+        if depth is not None and "z" in frames.extra:
+            z = frames.extra["z"][rows, t_index]
+            keep &= (z <= -depth[0]) & (z >= -depth[1])
+        return rows[keep]
+
     def _conc_section(t_index):
         """(distance edges km, depth edges m, water concentration (depth, distance)), weight per m3 of water;
         the mean over the period of t_index with a period mean chosen"""
         geom = state["geom"]
         length = geom["cum"][-1]
-        x_edges = np.linspace(0.0, length, 101)
+        x_edges = np.linspace(0.0, length, cells["along"] + 1)
         floor = np.interp(0.5 * (x_edges[:-1] + x_edges[1:]), geom["s"], np.nan_to_num(geom["seafloor"]))
         deep = max(float(floor.max()), 1.0)
-        z_edges = z_edges_all[:np.searchsorted(z_edges_all, deep) + 1]
-        if period_t is not None and conc_box.currentIndex() == 1:
-            k = int(np.clip(np.searchsorted(period_t, frames.time[t_index], side="right") - 1, 0, len(period_t) - 2))
-            t_list = np.nonzero((frames.time >= period_t[k]) & (frames.time < period_t[k + 1]))[0]
-            label = f"{conc_period} mean"
+        z_edges = np.linspace(0.0, deep, cells["depth"] + 1)
+        if conc_box.currentIndex() > 0:
+            period = periods[conc_box.currentIndex() - 1]
+            if period not in period_edges:
+                period_edges[period] = viewer_io.period_edges(
+                    frames.time, viewer_io.PERIOD_FREQ[period]).values.astype("datetime64[ns]")
+            edges = period_edges[period]
+            k = int(np.clip(np.searchsorted(edges, frames.time[t_index], side="right") - 1, 0, len(edges) - 2))
+            t_list = np.nonzero((frames.time >= edges[k]) & (frames.time < edges[k + 1]))[0]
+            k, label = (period, k), f"{period} mean"
         else:
             k, t_list, label = None, [t_index], "this frame"
-        key = (id(geom), state["width"], k if k is not None else ("frame", t_index))
+        filtered = filtered_btn.isChecked() and _filters_active()
+        row_mask, var_filter, depth = get_filters()
+        key = (id(geom), state["width"], tuple(cells.values()), k if k is not None else ("frame", t_index),
+               filtered and (id(row_mask), str(var_filter), depth))
         if state["conc_cache"] is not None and state["conc_cache"][0] == key:
             return state["conc_cache"][1]
         frames.ensure_loaded("mass")
         has_specie = frames.ensure_loaded("specie")
-        rows = np.nonzero(frames.row_mask)[0] if frames.row_mask is not None else np.arange(frames.lon.shape[0])
+        all_rows = np.arange(frames.lon.shape[0])
+        rows = all_rows[row_mask] if filtered and row_mask is not None else all_rows
         mass = np.zeros((len(z_edges) - 1, len(x_edges) - 1))
         for t in t_list:
-            idx, along = _in_band(rows, t)
+            rows_t = _rows_at(t, rows) if filtered else rows
+            idx, along = _in_band(rows_t, t)
             if not len(idx):
                 continue
-            r = rows[idx]
+            r = rows_t[idx]
             w = np.nan_to_num(np.asarray(frames.extra["mass"][r, t], dtype=float))
             depth = -np.nan_to_num(np.asarray(frames.extra["z"][r, t], dtype=float)) if "z" in frames.extra \
                 else np.zeros(len(r))
@@ -5635,7 +5726,19 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             else:
                 title.append(f"no water concentration ({label})")
         n_shown = 0
+        active = _filters_active()
+        filtered_btn.setEnabled(active)
         rows = np.asarray(get_current_rows())
+        if show in ("particles", "both") and active and not filtered_btn.isChecked():
+            # all particles: the ones the filters leave out light gray, under the filtered ones
+            idx_all, along_all = _in_band(np.arange(frames.lon.shape[0]), t_index)
+            others = ~np.isin(idx_all, rows)
+            if others.any():
+                z_o = (np.asarray(frames.extra["z"][idx_all[others], t_index], dtype=float) if "z" in frames.extra
+                       else np.zeros(int(others.sum())))
+                ax.scatter(along_all[others] / 1000, -np.nan_to_num(z_o), s=6, c="0.75", edgecolors="none",
+                           zorder=3)
+                n_shown += int(others.sum())
         if show in ("particles", "both") and len(rows):
             idx, along = _in_band(rows, t_index)
             if len(idx):
@@ -5650,24 +5753,30 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
                 else:
                     colors = "0.25"
                 ax.scatter(along / 1000, -np.nan_to_num(z), s=6, c=colors, edgecolors="none", zorder=3)
-                n_shown = len(idx)
+                n_shown += len(idx)
             title.append(f"{n_shown} particles")
         s_km, floor = geom["s"] / 1000, geom["seafloor"]
         deep = float(np.nanmax(floor)) if np.isfinite(floor).any() else 0.0
         bottom = max(deep, float(ax.get_ylim()[1]) if n_shown else 0.0, 10.0) * 1.05
         if np.isfinite(floor).any():
             ax.fill_between(s_km, np.nan_to_num(floor, nan=0.0), bottom, color="0.55", zorder=2, linewidth=0)
-        for c in geom["cum"][1:-1] / 1000:
+        for c in np.linspace(0.0, geom["cum"][-1] / 1000, cells["along"] + 1)[1:-1]:  # the cells along
             ax.axvline(c, color="0.7", linestyle=":", linewidth=0.8)
+        bends = geom["cum"][1:-1] / 1000
+        if len(bends):  # the transect's bends: marks on the surface
+            ax.plot(bends, np.zeros(len(bends)), "v", color="0.3", markersize=5, clip_on=False, zorder=4)
         ax.set_xlim(0, geom["cum"][-1] / 1000)
         ax.set_ylim(bottom, 0)
         title.append(f"within {state['width'] / 2000:g} km")
         ax.set_title(", ".join(title), fontsize=9)
         canvas.draw_idle()
 
+    def _on_cells(axis, value):
+        cells[axis] = int(value)
+        update()
+
     def _on_width(value):
-        state["width"] = value * 100.0
-        width_label.setText(f"{value / 10:g} km")
+        state["width"] = value * 1000.0
         _draw_band()
         update()
 
@@ -5685,6 +5794,13 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         try:
             frames.ensure_loaded("z")
             state["geom"] = _geometry()
+            if state["new"] and state["geom"] is not None:  # a new transect: a band 5 % of its length wide
+                state["new"] = False
+                width_km = float(np.clip(round(0.05 * state["geom"]["cum"][-1] / 100) / 10, 0.1, 50.0))
+                state["width"] = width_km * 1000.0
+                width_box.box.blockSignals(True)
+                width_box.box.setValue(width_km)
+                width_box.box.blockSignals(False)
         except Exception:
             import traceback
             log(f"transect failed:\n{traceback.format_exc()}")
@@ -5699,18 +5815,75 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             state["layer_before"] = viewer.layers.selection.active
         viewer.layers.selection.active = line_layer
         line_layer.mode = "add_path"
+        state["new"] = True
 
     def _on_clear():
         line_layer.data = []
 
+    def _set_box(box, value):
+        box.box.blockSignals(True)
+        box.box.setValue(value)
+        box.box.blockSignals(False)
+
+    def _on_save():
+        if not len(line_layer.data):
+            return
+        path, _ = QFileDialog.getSaveFileName(panel, "Save transect", state.get("dir", ""), "GeoJSON (*.geojson)")
+        if not path:
+            return
+        if not path.lower().endswith((".geojson", ".json")):
+            path += ".geojson"
+        v = np.asarray(line_layer.data[-1])[:, -2:]
+        lon, lat = from_display_xy(v[:, 0], v[:, 1], projection)
+        feature = {"type": "Feature",
+                   "geometry": {"type": "LineString",
+                                "coordinates": [[round(float(a), 6), round(float(b), 6)] for a, b in zip(lon, lat)]},
+                   "properties": {"band_width_km": state["width"] / 1000, "cells_along": cells["along"],
+                                  "cells_depth": cells["depth"]}}
+        with open(path, "w") as fh:
+            json.dump(feature, fh, indent=1)
+        state["dir"] = os.path.dirname(path)
+        log(f"transect saved: {path}")
+
+    def _on_load():
+        path, _ = QFileDialog.getOpenFileName(panel, "Load transect", state.get("dir", ""),
+                                              "GeoJSON (*.geojson *.json)")
+        if not path:
+            return
+        state["dir"] = os.path.dirname(path)
+        try:
+            with open(path) as fh:
+                obj = json.load(fh)
+            features = obj.get("features", [obj]) if obj.get("type") == "FeatureCollection" else [obj]
+            feature = next(f for f in features
+                           if (f.get("geometry") or f).get("type") == "LineString")
+            coords = np.asarray((feature.get("geometry") or feature)["coordinates"], dtype=float)
+        except (OSError, ValueError, KeyError, StopIteration, AttributeError) as err:
+            QMessageBox.warning(panel, "Load transect", f"No transect line in {path}:\n{err}")
+            return
+        props = feature.get("properties") or {}
+        if "band_width_km" in props:
+            state["width"] = float(np.clip(float(props["band_width_km"]), 0.1, 50.0)) * 1000
+            _set_box(width_box, state["width"] / 1000)
+        for axis in cells:
+            if f"cells_{axis}" in props:
+                cells[axis] = int(np.clip(int(props[f"cells_{axis}"]), 2, 500))
+                _set_box(cell_boxes[axis], cells[axis])
+        state["new"] = False  # keep the saved band width
+        row, col = to_display_xy(coords[:, 0], coords[:, 1], projection)
+        list_when_used.now(line_layer)
+        line_layer.data = []
+        line_layer.add_paths([np.column_stack([row, col])])
+        log(f"transect loaded: {path}")
+
     draw_btn.clicked.connect(_on_draw)
     clear_btn.clicked.connect(_on_clear)
-    width_slider.valueChanged.connect(_on_width)
+    save_btn.clicked.connect(lambda: _on_save())
+    load_btn.clicked.connect(lambda: _on_load())
     show_box.currentTextChanged.connect(lambda _text: update())
     conc_box.currentIndexChanged.connect(lambda _i: update())
     line_layer.events.data.connect(_debounce(_on_line_changed, delay_ms=200))
     dock.visibilityChanged.connect(lambda visible: update() if visible else None)
-    _on_width(width_slider.value())
     return update
 
 
@@ -7205,10 +7378,11 @@ def main():
     for layer in list(viewer.layers):
         layer.mouse_drag_callbacks.append(click_callback)
     # layers added later (paths, ...) get it too: napari only sends clicks to
-    # the active layer. Not the drawing layers for the filter areas.
+    # the active layer. Not the drawing layers for the filter areas and the transect.
     viewer.layers.events.inserted.connect(
         lambda event: event.value.mouse_drag_callbacks.append(click_callback)
-        if not event.value.name.endswith("filter areas") else None)
+        if not event.value.name.endswith("filter areas") and not event.value.name.startswith("transect")
+        else None)
 
     time_values = ds["time"].values
 
@@ -7325,7 +7499,9 @@ def main():
                                             view=view))
     update_frame.after.append(_setup_transect(viewer, frames, projection, points_layer, get_current_rows,
                                               get_current_t_index, add_dock, time_labels,
-                                              viewer_io.species_names(ds), args.conc_period))
+                                              viewer_io.species_names(ds), args.conc_period,
+                                              lambda: (frames.row_mask, set_color_by.get_filter(),
+                                                       set_color_by.get_depth())))
     if args.three_d is not None:
         _build_3d()
     else:
