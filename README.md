@@ -1,3 +1,5 @@
+<p align="center"><img src="docs/logo.png" width="360" alt="alibi: a researcher following a particle with a magnifying glass"></p>
+
 # alibi
 
 *alibi* is Latin for "elsewhere", where drifting particles always end up; the viewer checks

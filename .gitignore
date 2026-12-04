@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 *.png
+!docs/*.png
 odviewer_logs/
 alibi_logs/
 # site configs with local paths (config/example.toml shows every key)
