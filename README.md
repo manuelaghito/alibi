@@ -19,8 +19,8 @@ git clone https://github.com/manuelaghito/alibi.git
 cd alibi
 conda create -n alibi python=3.11 -y
 conda activate alibi
-pip install napari matplotlib xarray netCDF4 pyproj pandas numpy scipy roaring-landmask
-pip install "pyside6==6.7.3"
+pip install "napari==0.9.2" "pyside6==6.7.3"
+pip install matplotlib xarray netCDF4 pyproj pandas numpy scipy roaring-landmask
 python alibi.py /path/to/opendrift_output.nc
 ```
 
@@ -29,9 +29,10 @@ raster), `opendrift` (species names of ChemicalDrift runs that don't store them 
 `psutil` (memory check on systems without `/proc/meminfo`), `pyarrow` and `zarr` (Parcels
 output, see below).
 
-**Pin PySide6 to 6.7.3**: newer versions (e.g. 6.12) crash with napari 0.9
-(`none_dealloc ... Aborted`). To change it, reinstall `pyside6`, `pyside6-essentials`,
-`pyside6-addons` and `shiboken6` together at the same version.
+**Keep napari 0.9.2 with PySide6 6.7.3**, the tested pair: newer PySide6 (e.g. 6.12) crashes
+alibi (`none_dealloc ... Aborted`), and newer napari refuses Qt older than 6.8.3. To change
+PySide6, reinstall `pyside6`, `pyside6-essentials`, `pyside6-addons` and `shiboken6`
+together at the same version.
 
 ## Configuration
 
