@@ -19,7 +19,7 @@ git clone https://github.com/manuelaghito/alibi.git
 cd alibi
 conda create -n alibi python=3.11 -y
 conda activate alibi
-pip install "napari==0.9.2" "pyside6==6.7.3"
+pip install "napari==0.10.0" "pyside6==6.12.0"
 pip install matplotlib xarray netCDF4 pyproj pandas numpy scipy roaring-landmask
 python alibi.py /path/to/opendrift_output.nc
 ```
@@ -29,9 +29,13 @@ raster), `opendrift` (species names of ChemicalDrift runs that don't store them 
 `psutil` (memory check on systems without `/proc/meminfo`), `pyarrow` and `zarr` (Parcels
 output, see below).
 
-**Keep napari 0.9.2 with PySide6 6.7.3**, the tested pair: newer PySide6 (e.g. 6.12) crashes
-alibi (`none_dealloc ... Aborted`), and newer napari refuses Qt older than 6.8.3. To change
-PySide6, reinstall `pyside6`, `pyside6-essentials`, `pyside6-addons` and `shiboken6`
+**napari and PySide6 versions.** Tested so far: napari 0.10.0 with PySide6 6.12.0, and napari
+0.9.2 with PySide6 6.7.3. Known not to work: napari 0.9 with PySide6 6.12, which
+crashes (`none_dealloc ... Aborted`), and napari 0.10 with PySide6 older than 6.8.3, which
+refuses to start. alibi has not yet been tested widely enough for a complete list of working
+versions and dependencies: please report the versions you use when something fails
+(`python -c "import napari, PySide6; print(napari.__version__, PySide6.__version__)"`). To
+change PySide6, reinstall `pyside6`, `pyside6-essentials`, `pyside6-addons` and `shiboken6`
 together at the same version.
 
 ## Configuration
