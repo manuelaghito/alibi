@@ -3,7 +3,7 @@
 *alibi* is Latin for "elsewhere", where drifting particles always end up; the viewer checks
 each one's alibi, where it was at every output time.
 
-Interactive napari viewer for particle-tracking output: OpenDrift (any model) and LADiM.
+Interactive napari viewer for particle-tracking output: OpenDrift (any model), LADiM and Parcels.
 It plays back the particles over time, over land from GSHHG, OpenStreetMap or the run's
 own ocean model grid; computes concentration maps on that grid or a regular one; shows
 any particle's variables over time with a click, and which particles made a
