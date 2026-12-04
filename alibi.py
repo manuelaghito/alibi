@@ -1041,7 +1041,7 @@ def _load_steps(ds, every):
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("input", type=Path, help="OpenDrift output file, "
-                                            "or a LADIM output file, folder, or quoted glob of files")
+                                            "a folder or quoted glob of them, or the same of LADIM output")
     p.add_argument("--conc-period",
                    choices=("none", "instantaneous", *PERIOD_MODES), default="none",
                    help="Concentration map: 'none' (default) shows only the particles; "
@@ -5490,10 +5490,15 @@ def main():
         args.subset_key = {"subset": (args.start, args.end, args.output_step, args.every, args.grid_file,
                                       str(args.input))}
     else:
-        local_path = viewer_io.local_tmp_copy(
-            args.input, skip_copy=not args.local_copy, tmp_dir=args.tmp_dir
-        )
-        ds = viewer_io.open_trajectory_dataset(local_path)
+        files = viewer_io.opendrift_files(args.input)
+        if not files:
+            raise SystemExit(f"no files match {args.input}")
+        if len(files) == 1:
+            ds = viewer_io.open_trajectory_dataset(viewer_io.local_tmp_copy(
+                files[0], skip_copy=not args.local_copy, tmp_dir=args.tmp_dir))
+        else:
+            ds = viewer_io.open_trajectory_files(files)
+            args.subset_key = {"files": str(args.input)}
         if args.start or args.end or args.output_step or args.every > 1:
             ds = viewer_io.subset_dataset(ds, start=args.start, end=args.end, step_hours=args.output_step,
                                           every=args.every)
@@ -5501,7 +5506,8 @@ def main():
                 n_rows = ds.sizes["trajectory"]
                 ds = viewer_io.trim_inactive_rows(ds)
                 log(f"Rows with particles in the window: {ds.sizes['trajectory']} of {n_rows}")
-            args.subset_key = {"subset": (args.start, args.end, args.output_step, args.every)}
+            args.subset_key = {**getattr(args, "subset_key", {}),
+                               "subset": (args.start, args.end, args.output_step, args.every)}
             log(f"Loading {ds.sizes['trajectory']} particles x {ds.sizes['time']} output times "
                 f"({ds.time.values[0]} .. {ds.time.values[-1]})")
         # lon, lat, plus z, mass, specie when a concentration map is made at startup; float32 each

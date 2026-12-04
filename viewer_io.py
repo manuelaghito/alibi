@@ -135,9 +135,61 @@ def species_names(ds: xr.Dataset) -> list:
     return names
 
 
-def open_trajectory_dataset(path: Path) -> xr.Dataset:
+def opendrift_files(path) -> list:
+    """The files behind path: a file, a folder of .nc files, or a glob pattern"""
+    path = Path(path)
+    if path.is_dir():
+        return sorted(path.glob("*.nc"))
+    if any(c in str(path) for c in "*?["):
+        return sorted(path.parent.glob(path.name))
+    return [path]
+
+
+def open_trajectory_files(files: list) -> xr.Dataset:
+    """One dataset from several OpenDrift files, in name order: chunks of one run (each file
+    carrying on the particles of the one before) joined in time, else separate runs joined as
+    separate particles, renumbered, on the union of their output times. Lazy (dask)."""
+    if len(files) == 1:
+        return open_trajectory_dataset(files[0])
+    dss = [open_trajectory_dataset(f, chunks={}) for f in files]
+    if _continued_runs(dss):
+        for i in range(1, len(dss)):
+            dss[i] = dss[i].sel(time=dss[i].time > dss[i - 1].time.values[-1])
+        print(f"{len(files)} files: chunks of one run, joined in time", flush=True)
+        ds = xr.concat(dss, dim="time", data_vars="minimal", coords="minimal", compat="override",
+                       join="outer", combine_attrs="override")
+    else:
+        offset = 0
+        for i, d in enumerate(dss):
+            dss[i] = d.assign_coords(trajectory=np.arange(offset, offset + d.sizes["trajectory"]))
+            offset += d.sizes["trajectory"]
+        print(f"{len(files)} files: separate runs, {offset} particles", flush=True)
+        ds = xr.concat(dss, dim="trajectory", data_vars="minimal", coords="minimal", compat="override",
+                       join="outer", combine_attrs="override")
+    return ds.transpose("trajectory", "time", ...)
+
+
+def _continued_runs(dss) -> bool:
+    """True when each file starts where the one before ended, with the same particles: the
+    positions of the rows alive at the joint differ by under 0.2 deg"""
+    for a, b in zip(dss, dss[1:]):
+        if b.time.values[0] < a.time.values[-1] or not np.array_equal(
+                a.trajectory.values, b.trajectory.values[:a.sizes["trajectory"]]):
+            return False
+        n = a.sizes["trajectory"]
+        lon_a, lat_a = (a[v][:, -1].values for v in ("lon", "lat"))
+        lon_b, lat_b = (b[v][:n, 0].values for v in ("lon", "lat"))
+        alive = np.isfinite(lon_a) & np.isfinite(lon_b)
+        if alive.sum() < 0.5 * np.isfinite(lon_a).sum() or not alive.any():
+            return False
+        if np.median(np.hypot(lon_a - lon_b, lat_a - lat_b)[alive]) > 0.2:
+            return False
+    return True
+
+
+def open_trajectory_dataset(path: Path, **kw) -> xr.Dataset:
     """Open a concatenated*.nc trajectory file, with a clear error if it's not one."""
-    ds = xr.open_dataset(path)
+    ds = xr.open_dataset(path, **kw)
     missing = [v for v in ("lon", "lat", "time") if v not in ds.variables]
     if missing:
         raise SystemExit(

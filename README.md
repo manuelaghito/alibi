@@ -50,7 +50,10 @@ ln -s /path/to/site.toml ~/.config/alibi/config.toml
 
 ## Input
 
-Any OpenDrift output file works as it is (one row per particle).
+Any OpenDrift output file works as it is (one row per particle). Several files, as a
+folder or a quoted glob (`"out/run_*.nc"`), open as one: chunks of one run (each file
+carrying on the particles of the one before) are joined in time, separate runs are shown
+together as separate particles.
 
 ## LADiM input
 
