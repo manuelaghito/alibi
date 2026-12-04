@@ -2,8 +2,9 @@
 
 # alibi
 
-*alibi* is Latin for "elsewhere", where drifting particles always end up; the viewer checks
-each one's alibi, where it was at every output time.
+*alibi* is Latin for "elsewhere", where drifting particles always end up. Did the particle get
+lost? Why isn't it where it was supposed to be? Too hot? Too salty? Whatever happened, alibi
+helps you find out.
 
 Interactive napari viewer for particle-tracking output: OpenDrift (any model), LADiM and Parcels.
 It plays back the particles over time, over land from GSHHG, OpenStreetMap or the run's
