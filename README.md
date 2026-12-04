@@ -158,10 +158,11 @@ the mouse. "Show trajectories" draws the paths of the filtered particles.
 A few more options are for particular data sets and run setups; see
 [docs/special_setups.md](docs/special_setups.md).
 
-## Precomputing on a server
+## Precomputing
 
-For long runs, the period concentration maps can be computed in parallel on a server
-and then opened by the viewer started with the same options on the same file:
+For long runs, the period concentration maps can be computed beforehand, in parallel,
+without the viewer; the viewer started with the same options on the same file then
+opens them at once:
 
 ```bash
 python conc_stack.py run.nc --mode monthly --grid norkyst --workers 36 --config site.toml
