@@ -8,8 +8,8 @@ helps you find out.
 
 Interactive napari viewer for particle-tracking output: OpenDrift (any model), LADiM and Parcels.
 It plays back the particles over time, over land from GSHHG, OpenStreetMap or the run's
-own ocean model grid; computes concentration maps on that grid or a regular one; shows
-any particle's variables over time with a click, and which particles made a
+own ocean model grid; shows any particle's variables over time with a click; computes
+concentration maps on that grid or a regular one, and shows which particles made a
 concentration hotspot with a Shift+click; filters particles by variable, depth and
 area; and shows the particles at their depth in 3D.
 
