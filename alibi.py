@@ -530,7 +530,7 @@ def sprite_markers(viewer, points_layer):
         screen = np.rint((pts - top_left) * camera.zoom).astype(int) - px // 2
         screen = screen[(screen[:, 0] > -px) & (screen[:, 0] < h) & (screen[:, 1] > -px) & (screen[:, 1] < w)]
         icon = _sized(px)
-        for r, c in screen[:20000]:
+        for r, c in screen[:5000]:
             r0, c0, r1, c1 = max(r, 0), max(c, 0), min(r + px, h), min(c + px, w)
             patch = icon[r0 - r:r1 - r, c0 - c:c1 - c]
             keep = patch[..., 3] > 0
