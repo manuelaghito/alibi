@@ -18,22 +18,23 @@ area; and shows the particles at their depth in 3D.
 ```bash
 git clone https://github.com/manuelaghito/alibi.git
 cd alibi
-conda create -n alibi python=3.11 -y
+conda create -n alibi python=3.12 -y
 conda activate alibi
 pip install "napari==0.10.0" "pyside6==6.12.0"
 pip install matplotlib xarray netCDF4 pyproj pandas numpy scipy roaring-landmask
 python alibi.py /path/to/opendrift_output.nc
 ```
 
-Python 3.11 or newer. Optional: `shapely>=2.1` (land drawn as vector polygons instead of a
+Python 3.12 or newer (3.11 only with PySide6 older than 6.12, see below). Optional: `shapely>=2.1` (land drawn as vector polygons instead of a
 raster), `opendrift` (species names of ChemicalDrift runs that don't store them in the file),
 `psutil` (memory check on systems without `/proc/meminfo`), `pyarrow` and `zarr` (Parcels
 output, see below).
 
-**napari and PySide6 versions.** Tested so far: napari 0.10.0 with PySide6 6.12.0, and napari
-0.9.2 with PySide6 6.7.3. Known not to work: napari 0.9 with PySide6 6.12, which
-crashes (`none_dealloc ... Aborted`), and napari 0.10 with PySide6 older than 6.8.3, which
-refuses to start. alibi has not yet been tested widely enough for a complete list of working
+**napari and PySide6 versions.** Tested so far: napari 0.10.0 with PySide6 6.11.3 (Python 3.11),
+and napari 0.9.2 with PySide6 6.7.3. Known not to work: PySide6 6.12 on Python 3.11, which crashes after
+some minutes of use (`Fatal Python error: none_dealloc` or `bool_dealloc ... Aborted`, printed in
+the terminal only: PySide6 releases `None` once too often, harmless from Python 3.12 on), and
+napari 0.10 with PySide6 older than 6.8.3, which refuses to start. alibi has not yet been tested widely enough for a complete list of working
 versions and dependencies: please report the versions you use when something fails
 (`python -c "import napari, PySide6; print(napari.__version__, PySide6.__version__)"`). To
 change PySide6, reinstall `pyside6`, `pyside6-essentials`, `pyside6-addons` and `shiboken6`
