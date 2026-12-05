@@ -170,7 +170,7 @@ the mouse. The View panel's Trajectories button draws the paths of the filtered 
 | Click in an inspector plot | Jumps to that time |
 | Left / Right arrow | One output time back / forward; hold to play |
 | 3D panel's button, or napari's 2D/3D | Switches view; in 3D, drag turns, Shift+drag pans, the wheel zooms |
-| Filter panel | Draw "start from" and "passing through" boxes or polygons with the mouse |
+| Filter panel | Draw Start (where particles started) and Target (where they passed) boxes or polygons with the mouse |
 
 napari's console (the `>_` button) has, besides `viewer`: `ds`, the loaded dataset
 (dims `trajectory, time`); `args`, the options; `selected_rows()` and `current_rows()`, the

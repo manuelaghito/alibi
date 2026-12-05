@@ -2187,122 +2187,108 @@ class ColorByControl(QWidget):
         self.on_change(var, self.log_checkbox.isChecked(), self.cmap_combo.currentText())
 
 
+# a filter in use: the field blue, as napari's pressed buttons
+FILTER_IN_USE_STYLE = "QLineEdit { background-color: #005a9e; color: white; }"
+
+
 class FilterByControl(QWidget):
-    """Show only particles whose chosen variable matches a filter at the shown time, e.g.
-    "11907, 11910-11920, 119*, >=-20" (any item; see viewer_io.parse_value_filter). Constant
-    per-particle variables such as LADIM's farmid work the same way. on_change(var, text) applies
-    (raises ValueError on text it does not understand); value_range(var) gives (min, max)."""
+    """Show only particles whose variables match filters at the shown time, one line per variable,
+    e.g. z "-20--10" and age "<3600": a particle must match every line, and any item of a line
+    ("1, 2, 10-50, >=-20, 12*", see viewer_io.parse_value_filter). Constant per-particle variables
+    such as LADIM's farmid work the same way. on_change([(var, text), ...]) applies (raises
+    ValueError, naming the variable, on text it does not understand); value_range(var) gives
+    (min, max)."""
+
+    TIP = ("Comma-separated, any may match: a value (2), a range with its ends (10-50, -20--5), a "
+           "comparison (>=-20, <5), or a wildcard on whole numbers (12*: 12, 120-129, 1200...; 1?: 10-19). "
+           "Enter applies, empty: no filter.")
 
     def __init__(self, available_vars, on_change, value_range, parent=None):
         super().__init__(parent)
-        self.on_change, self.value_range = on_change, value_range
+        self.on_change, self.value_range, self.available_vars = on_change, value_range, available_vars
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.combo = QComboBox()
-        self.combo.addItem("no variable filter")
-        self.combo.addItems(available_vars)
-        self.combo.setToolTip("Show only particles whose value of this variable matches the filter")
-        self.combo.currentIndexChanged.connect(self._on_var)
-        row = QHBoxLayout()
-        row.addWidget(self.combo)
-        self.edit = QLineEdit()
-        self.edit.setPlaceholderText("e.g. 11907, 11910-11920, 119*, >=-20")
-        self.edit.setToolTip("Comma-separated, any may match: a value (11907), a range with its ends "
-                             "(11907-11910, -20--5), a comparison (>=-20, <5), or a wildcard on whole "
-                             "numbers (119*, 1190?). Enter applies.")
-        self.edit.returnPressed.connect(self.apply)
-        row.addWidget(self.edit, 1)
-        layout.addLayout(row)
+        self.rows_layout = QVBoxLayout()
+        self.rows_layout.setSpacing(2)
+        layout.addLayout(self.rows_layout)
+        add_btn = QPushButton("+ variable")
+        add_btn.setToolTip("Another variable to filter on: particles must match every line")
+        add_btn.clicked.connect(lambda: self._add_row())
+        add_row = QHBoxLayout()
+        add_row.addWidget(add_btn)
+        add_row.addStretch()
+        layout.addLayout(add_row)
         self.status = QLabel("")
         self.status.setStyleSheet("font-size: 9px;")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.status.hide()
+        self.rows = []  # (widget, combo, edit)
+        self._applied = None  # the lines last applied (leaving a field unchanged does nothing)
+        self._add_row()
 
-    def _var(self):
-        index = self.combo.currentIndex()
-        return None if index == 0 else self.combo.itemText(index)
+    def _add_row(self):
+        widget = QWidget()
+        row = QHBoxLayout(widget)
+        row.setContentsMargins(0, 0, 0, 0)
+        combo = QComboBox()
+        combo.addItem("variable")
+        combo.addItems(self.available_vars)
+        combo.setToolTip("Show only particles whose value of this variable matches the filter")
+        edit = QLineEdit()
+        edit.setPlaceholderText("e.g. 1, 2, 10-50, >=-20, 12*")
+        edit.setToolTip(self.TIP)
+        remove = QPushButton("×")
+        remove.setFixedWidth(24)
+        remove.setToolTip("Remove this line")
+        row.addWidget(combo)
+        row.addWidget(edit, 1)
+        row.addWidget(remove)
+        entry = (widget, combo, edit)
+        combo.currentIndexChanged.connect(lambda _i: self._on_var(combo))
+        edit.editingFinished.connect(lambda: self._lines() != self._applied and self.apply())
+        edit.textEdited.connect(lambda _t: edit.setStyleSheet(""))  # blue again once applied
+        remove.clicked.connect(lambda: self._remove_row(entry))
+        self.rows.append(entry)
+        self.rows_layout.addWidget(widget)
+
+    def _remove_row(self, entry):
+        if len(self.rows) == 1:  # the last line is only emptied
+            entry[1].setCurrentIndex(0)
+            entry[2].clear()
+        else:
+            self.rows.remove(entry)
+            entry[0].deleteLater()
+        self.apply()
+
+    def _lines(self):
+        return [(combo.currentText(), edit.text().strip()) for _w, combo, edit in self.rows
+                if combo.currentIndex() > 0 and edit.text().strip()]
 
     def _say(self, text):
         self.status.setText(text)
         self.status.setVisible(bool(text))
 
-    def _on_var(self, *_):
-        var = self._var()
-        self.edit.clear()
-        self.on_change(None, None)
-        if var is None:
-            self._say("")
-            return
-        vmin, vmax = self.value_range(var)
-        self._say(f"{var}: {vmin:.6g} to {vmax:.6g} over all particles and times")
+    def _on_var(self, combo):
+        if combo.currentIndex() > 0:
+            vmin, vmax = self.value_range(combo.currentText())
+            self._say(f"{combo.currentText()}: {vmin:.6g} to {vmax:.6g} over all particles and times")
+        if self._lines() != self._applied:
+            self.apply()
 
     def apply(self):
-        var, text = self._var(), self.edit.text().strip()
-        if var is None or not text:
-            self.on_change(None, None)
-            self._say("")
-            return
+        lines = self._lines()
+        self._applied = lines
         try:
-            self.on_change(var, text)
+            self.on_change(lines)
         except ValueError as err:
+            lines = []
             self._say(str(err))
-            return
-        self._say(f"showing {var}: {text}")
-
-    def clear(self):
-        self.combo.setCurrentIndex(0)
-
-
-class DepthFilterControl(QWidget):
-    """Show only particles in a depth band: its top on a slider, its thickness, in m.
-    on_change((top, bottom)) or on_change(None); max_depth() the deepest particle (m)."""
-
-    def __init__(self, on_change, max_depth, parent=None):
-        super().__init__(parent)
-        self.on_change, self.max_depth = on_change, max_depth
-        row = QHBoxLayout(self)
-        row.setContentsMargins(0, 0, 0, 0)
-        self.box = QCheckBox("Depth")
-        self.box.setToolTip("Show only the particles in this depth band (the selected ones always)")
-        self.box.toggled.connect(self._toggled)
-        row.addWidget(self.box)
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.setToolTip("Top of the depth band (m)")
-        self.slider.setEnabled(False)
-        row.addWidget(self.slider, 1)
-        self.thickness = QSpinBox()
-        self.thickness.setRange(1, 10_000)
-        self.thickness.setValue(10)
-        self.thickness.setSuffix(" m")
-        self.thickness.setToolTip("Thickness of the depth band")
-        self.thickness.setKeyboardTracking(False)
-        row.addWidget(self.thickness)
-        self._timer = QTimer(self)
-        self._timer.setSingleShot(True)
-        self._timer.setInterval(100)
-        self._timer.timeout.connect(self._apply)
-        self.slider.valueChanged.connect(lambda _v: self._timer.start())
-        self.thickness.valueChanged.connect(lambda _v: self._timer.start())
-
-    def _toggled(self, on):
-        if on and self.slider.maximum() == 0:
-            self.slider.setRange(0, max(1, int(np.ceil(self.max_depth()))))
-        self.slider.setEnabled(on)
-        self._apply()
-
-    def _apply(self):
-        if not self.box.isChecked():
-            self.box.setText("Depth")
-            self.on_change(None)
-            return
-        top = self.slider.value()
-        bottom = top + self.thickness.value()
-        self.box.setText(f"Depth {top}-{bottom} m")
-        self.on_change((top, bottom))
-
-    def clear(self):
-        self.box.setChecked(False)
+        else:
+            self._say("; ".join(f"{var}: {text}" for var, text in lines))
+        for _w, combo, edit in self.rows:
+            used = combo.currentIndex() > 0 and (combo.currentText(), edit.text().strip()) in lines
+            edit.setStyleSheet(FILTER_IN_USE_STYLE if used else "")
 
 
 class ViewControl(QWidget):
@@ -2314,7 +2300,7 @@ class ViewControl(QWidget):
             ("3D", "Particles", "Trajectories"))
     TIPS = {"Playback": "The Playback panel: time slider, play, speed",
             "Color by": "The Color by panel: colour the particles by a variable",
-            "Filter": "The Filter panel: a variable filter, a depth band, start and passing areas",
+            "Filter": "The Filter panel: filters on variables (depth: z), start and passing areas",
             "Concentration": "The Concentration panel: concentration maps, their grid and period",
             "Particles": "Show or hide the particles on the map",
             "3D": "Switch between the map and the 3D view: particles at their depth over the seafloor "
@@ -2410,53 +2396,62 @@ class SeedFilterControl(QWidget):
         self.after_apply = None
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        self.workers_edit = QLineEdit(" ".join(map(str, workers or [])))
-        self.workers_edit.returnPressed.connect(self.apply)
+        self.workers_edit = QLineEdit(", ".join(map(str, workers or [])))
+        self._applied = None  # the workers text last applied (leaving the field unchanged does nothing)
+        self.workers_edit.editingFinished.connect(
+            lambda: self.workers_edit.text() != self._applied and self.apply())
         if has_workers:  # skip's tiled runs only (pid_worker)
             row = QHBoxLayout()
             row.addWidget(QLabel("Started by workers:"))
-            self.workers_edit.setPlaceholderText("e.g. 19 26")
+            self.workers_edit.textEdited.connect(lambda _t: self.workers_edit.setStyleSheet(""))
+            self.workers_edit.setPlaceholderText("e.g. 1, 2, 10-50")
+            self.workers_edit.setToolTip("Workers and ranges of them, comma-separated; Enter applies, "
+                                         "empty: all")
             row.addWidget(self.workers_edit)
             layout.addLayout(row)
         grid = QGridLayout()
         grid.setHorizontalSpacing(2)
-        for i, (kind, label) in enumerate((("seed", "Start from (yellow)"), ("target", "Passing through (magenta)"))):
-            grid.addWidget(QLabel(label), 0, 3 * i, 1, 3)
+        self.draw_buttons = {}
+        areas = (("seed", "Start", "Particles that started inside these areas (yellow)"),
+                 ("target", "Target", "Particles that were inside these areas at some output time (magenta)"))
+        for i, (kind, label, tip) in enumerate(areas):
+            title = QLabel(label)
+            title.setToolTip(tip)
+            grid.addWidget(title, 0, 3 * i, 1, 3)
             for j, (text, mode) in enumerate((("Box", "rectangle"), ("Poly", "polygon"))):
                 b = QPushButton(text)
+                b.setCheckable(True)  # pressed (blue) while drawing and while areas of this shape filter
                 b.setToolTip("Box: drag. Poly: click corners, double-click to finish.")
                 b.clicked.connect(lambda _checked=False, k=kind, m=mode: on_draw(k, m))
                 grid.addWidget(b, 1, 3 * i + j)
+                self.draw_buttons[(kind, mode)] = b
             b = QPushButton("Clear")
             b.clicked.connect(lambda _checked=False, k=kind: on_clear_areas(k))
             grid.addWidget(b, 1, 3 * i + 2)
         for b in self.findChildren(QPushButton):
             b.setMinimumWidth(0)
         layout.addLayout(grid)
-        btn_row = QHBoxLayout()
-        self.apply_btn = QPushButton("Apply")
-        self.apply_btn.clicked.connect(self.apply)
-        self.clear_btn = QPushButton("Clear all")
-        self.clear_btn.clicked.connect(self._clear_all)
-        btn_row.addWidget(self.apply_btn)
-        btn_row.addWidget(self.clear_btn)
-        layout.addLayout(btn_row)
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
 
-    def _clear_all(self):
-        self.workers_edit.setText("")
-        self.on_clear_areas("seed")
-        self.on_clear_areas("target")
-        self.apply()
+    def show_used(self, kind, modes):
+        """Box/Poly of `kind` pressed for the shapes in `modes` ("rectangle", "polygon")"""
+        for mode in ("rectangle", "polygon"):
+            self.draw_buttons[(kind, mode)].setChecked(mode in modes)
 
     def apply(self):
-        try:
-            workers = [int(w) for w in self.workers_edit.text().replace(",", " ").split()]
-        except ValueError:
-            self.status.setText("workers: whole numbers separated by spaces")
-            return
+        text = self.workers_edit.text()
+        self._applied = text
+        workers = []
+        for part in re.sub(r"\s*-\s*", "-", text).replace(" ", ",").split(","):
+            m = re.fullmatch(r"(\d+)(?:-(\d+))?", part.strip())
+            if part.strip() and not m:
+                self.status.setText("workers: e.g. 1, 2, 10-50")
+                return
+            if m:
+                lo, hi = sorted((int(m.group(1)), int(m.group(2) or m.group(1))))
+                workers.extend(range(lo, hi + 1))
         self.status.setText("filtering...")
         QApplication.processEvents()
         try:
@@ -2465,6 +2460,7 @@ class SeedFilterControl(QWidget):
             self.status.setText(str(err))
             return
         self.status.setText("all particles" if n is None else f"{n} particles shown")
+        self.workers_edit.setStyleSheet(FILTER_IN_USE_STYLE if workers else "")
         if self.after_apply is not None:
             self.after_apply()
 
@@ -3082,7 +3078,6 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         "neighbor_arrows_enabled": False,
         "neighbor_radius": neighbor_radius,  # kernel (2r+1)x(2r+1), changed in the Neighbour velocity panel
         "filter": None,  # (var, items, text): see set_filter_by
-        "depth": None,  # (top, bottom) in m, positive down: see set_depth
     }
 
     def _color_by_range(var):
@@ -3247,13 +3242,9 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         state["t_index"] = t_index
         frame = frames.frame(t_index)
         if state["filter"] is not None:
-            var, items, _text = state["filter"]
-            keep = viewer_io.value_filter_mask(frame[var], items)
-            keep |= np.isin(frame["rows"], state["selected_rows"])
-            frame = {k: v[keep] for k, v in frame.items()}
-        if state["depth"] is not None:
-            top, bottom = state["depth"]
-            keep = (frame["z"] <= -top) & (frame["z"] >= -bottom)
+            keep = np.ones(len(frame["rows"]), dtype=bool)
+            for var, items, _text in state["filter"]:
+                keep &= viewer_io.value_filter_mask(frame[var], items)
             keep |= np.isin(frame["rows"], state["selected_rows"])
             frame = {k: v[keep] for k, v in frame.items()}
         if (state["focus_mode"] == "group" or state["hide_others"]) and len(state["selected_rows"]) > 0:
@@ -3904,31 +3895,23 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         state["color_by_colormap"] = colormap
         refresh()
 
-    def set_filter_by(var, text=None):
-        """Show only particles whose var at the shown time matches text (viewer_io.
-        parse_value_filter, e.g. "11907, 11910-11920, 119*"); var None or empty text shows all
-        again. The selected particle stays. ValueError for text it does not understand."""
-        if var is None or not (text or "").strip():
-            state["filter"] = None
-            refresh()
-            return
-        items = viewer_io.parse_value_filter(text)
-        frames.ensure_loaded(var)
-        state["filter"] = (var, items, text.strip())
+    def set_filter_by(lines):
+        """Show only particles whose variables at the shown time match every (var, text) line
+        (viewer_io.parse_value_filter, e.g. "11907, 11910-11920, 119*"); none: all again. The
+        selected particle stays. ValueError, naming the variable, for text it does not understand."""
+        filters = []
+        for var, text in lines:
+            try:
+                items = viewer_io.parse_value_filter(text)
+            except ValueError as err:
+                raise ValueError(f"{var}: {err}") from None
+            frames.ensure_loaded(var)
+            filters.append((var, items, text.strip()))
+        state["filter"] = filters or None
         refresh()
 
     set_color_by.set_filter = set_filter_by
-
-    def set_depth(depth_range):
-        """Show only particles between these depths (top, bottom) in m, positive down; None: all"""
-        if depth_range is not None:
-            frames.ensure_loaded("z")
-        state["depth"] = depth_range
-        refresh()
-
-    set_color_by.set_depth = set_depth
     set_color_by.get_filter = lambda: state["filter"]
-    set_color_by.get_depth = lambda: state["depth"]
     set_color_by.value_range = lambda var: (frames.ensure_loaded(var), _color_by_range(var))[1]
 
     update_frame.after = []  # each called with t_index after each redraw (3D view, transect)
@@ -4878,12 +4861,12 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             if row_mask is None and var_filter is None:
                 return None, None, ""
             key = [hashlib.sha1(np.packbits(row_mask).tobytes()).hexdigest()[:12] if row_mask is not None
-                   else None, list(var_filter[::2]) if var_filter is not None else None]
+                   else None, [[var, text] for var, _items, text in var_filter] if var_filter is not None else None]
             text = []
             if row_mask is not None:
-                text.append(f"start/passing filter: {int(row_mask.sum()):,} of {len(row_mask):,} particles")
+                text.append(f"start/target filter: {int(row_mask.sum()):,} of {len(row_mask):,} particles")
             if var_filter is not None:
-                text.append(f"{var_filter[0]}: {var_filter[2]}")
+                text.extend(f"{var}: {t}" for var, _items, t in var_filter)
             return (row_mask, var_filter), key, "; ".join(text)
 
         def cache_path_for(settings, filter_key=None):
@@ -4939,8 +4922,9 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             if particle_filter is not None:
                 row_mask, var_filter = particle_filter
                 if var_filter is not None:
-                    frames.ensure_loaded(var_filter[0])
-                    var_filter = (frames.extra[var_filter[0]], var_filter[1])
+                    for var, _items, _text in var_filter:
+                        frames.ensure_loaded(var)
+                    var_filter = [(frames.extra[var], items) for var, items, _text in var_filter]
                 mass = viewer_io.FilteredColumns(mass, row_mask, var_filter)
             out = viewer_io.build_concentration_mesh_stack(
                 frames.lon, frames.lat, frames.extra["z"], mass, frames.extra["specie"],
@@ -5623,7 +5607,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     filtered_btn = QPushButton("filtered particles")
     filtered_btn.setCheckable(True)
     filtered_btn.setChecked(True)
-    filtered_btn.setToolTip("Only the particles that pass the filters (Filter panel: areas, variable, depth), "
+    filtered_btn.setToolTip("Only the particles that pass the filters (Filter panel: variables, areas), "
                             "as on the map, or all of them; the others then light gray")
     filtered_btn.toggled.connect(lambda on: (filtered_btn.setText("filtered particles" if on else "all particles"),
                                              update()))
@@ -5721,19 +5705,16 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         return near[inside], along[inside]
 
     def _filters_active():
-        row_mask, var_filter, depth = get_filters()
-        return row_mask is not None or var_filter is not None or depth is not None
+        row_mask, var_filter = get_filters()
+        return row_mask is not None or var_filter is not None
 
     def _rows_at(t_index, rows):
-        """rows (of the given ones) that pass the variable and depth filters at t_index"""
-        _, var_filter, depth = get_filters()
+        """rows (of the given ones) that pass the variable filters at t_index"""
+        _, var_filter = get_filters()
         keep = np.ones(len(rows), dtype=bool)
-        if var_filter is not None:
-            frames.ensure_loaded(var_filter[0])
-            keep &= viewer_io.value_filter_mask(frames.extra[var_filter[0]][rows, t_index], var_filter[1])
-        if depth is not None and "z" in frames.extra:
-            z = frames.extra["z"][rows, t_index]
-            keep &= (z <= -depth[0]) & (z >= -depth[1])
+        for var, items, _text in var_filter or []:
+            frames.ensure_loaded(var)
+            keep &= viewer_io.value_filter_mask(frames.extra[var][rows, t_index], items)
         return rows[keep]
 
     def _conc_section(t_index):
@@ -5757,9 +5738,9 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         else:
             k, t_list, label = None, [t_index], "this frame"
         filtered = filtered_btn.isChecked() and _filters_active()
-        row_mask, var_filter, depth = get_filters()
+        row_mask, var_filter = get_filters()
         key = (id(geom), state["width"], tuple(cells.values()), k if k is not None else ("frame", t_index),
-               filtered and (id(row_mask), str(var_filter), depth))
+               filtered and (id(row_mask), str(var_filter)))
         if state["conc_cache"] is not None and state["conc_cache"][0] == key:
             return state["conc_cache"][1]
         frames.ensure_loaded("mass")
@@ -7607,8 +7588,7 @@ def main():
                                             view=view))
     update_transect = _setup_transect(viewer, frames, projection, points_layer, get_current_rows,
                                       get_current_t_index, add_dock, time_labels, viewer_io.species_names(ds),
-                                      args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter(),
-                                                                 set_color_by.get_depth()))
+                                      args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter()))
     update_frame.after.append(update_transect)
     for _name, _dock in (("Transect", update_transect.dock), ("Inspector", inspector_dock)):
         bind_dock(_name, _dock)
@@ -7763,7 +7743,7 @@ def main():
             name="start filter areas", edge_color="yellow", face_color=[1.0, 1.0, 0.0, 0.08],
             blending="translucent_no_depth"), 2.0)),
         "target": list_when_used(viewer, keep_screen_width(viewer, napari.layers.Shapes(
-            name="passing filter areas", edge_color="magenta", face_color=[1.0, 0.0, 1.0, 0.08],
+            name="target filter areas", edge_color="magenta", face_color=[1.0, 0.0, 1.0, 0.08],
             blending="translucent_no_depth"), 2.0)),
     }
     if args.start_bounds:
@@ -7830,6 +7810,15 @@ def main():
             _layer_before_draw[0] = viewer.layers.selection.active
         viewer.layers.selection.active = area_layers[kind]
         area_layers[kind].mode = "add_rectangle" if mode == "rectangle" else "add_polygon"
+        _show_area_buttons(kind)
+
+    def _show_area_buttons(kind, event=None):
+        """Box/Poly pressed while drawing that shape and while there are areas of it"""
+        layer = area_layers[kind]
+        modes = set(layer.shape_type) if len(layer.data) else set()
+        if layer.mode in ("add_rectangle", "add_polygon"):
+            modes.add(layer.mode[4:])
+        seed_filter_control.show_used(kind, modes)
 
     def _on_clear_areas(kind):
         area_layers[kind].data = []
@@ -7863,7 +7852,7 @@ def main():
             return "no particles to show"
         if n_all > n_max:
             rows = np.sort(np.random.default_rng(0).choice(rows, n_max, replace=False))
-        log(f"start/passing filter: showing {len(rows)} of {n_all} trajectories")
+        log(f"start/target filter: showing {len(rows)} of {n_all} trajectories")
         if len(rows) <= MANY_PATHS:
             many_paths_layer.data = np.empty((0, 2, 2))
             pw = seed_cache.get("pw")
@@ -7879,7 +7868,7 @@ def main():
         d = np.stack([R[:, 1:], C[:, 1:]], axis=-1) - p0
         ok = np.isfinite(p0).all(axis=-1) & np.isfinite(d).all(axis=-1)
         many_paths_layer.data = np.stack([p0[ok], d[ok]], axis=1)
-        log(f"start/passing filter: {int(ok.sum())} trajectory segments (every {step}. output time)")
+        log(f"start/target filter: {int(ok.sum())} trajectory segments (every {step}. output time)")
         return (f"{len(rows)} trajectories of {n_all} particles"
                 + (f", every {step}. output time" if step > 1 else ""))
 
@@ -7927,22 +7916,19 @@ def main():
             QTimer.singleShot(200, _particles_back)
     viewer.dims.events.ndisplay.connect(_paths_in_3d)
     _paths_in_3d()
-    # one Filter panel: the variable filter above the start / passing one, one Apply / Clear all
-    seed_filter_control.apply_btn.clicked.connect(filter_by_control.apply)
-    seed_filter_control.clear_btn.clicked.connect(filter_by_control.clear)
-    depth_filter_control = DepthFilterControl(
-        set_color_by.set_depth,
-        lambda: (frames.ensure_loaded("z"), float(np.nanmax(-np.asarray(frames.extra["z"]))))[1])
-    seed_filter_control.clear_btn.clicked.connect(depth_filter_control.clear)
+    # one Filter panel: the variable filters above the start / passing one
     filter_panel = QWidget()
     _filter_layout = QVBoxLayout(filter_panel)
     _filter_layout.addWidget(filter_by_control)
-    _filter_layout.addWidget(depth_filter_control)
     _filter_layout.addWidget(seed_filter_control)
     bind_dock("Filter", add_dock(filter_panel, name="Filter", area="left", visible=False))
     for _layer in area_layers.values():
         _changed = _make_area_changed(_layer)
         _layer.events.data.connect(lambda event=None, f=_changed: f())
+    for _kind, _layer in area_layers.items():
+        _layer.events.data.connect(lambda event=None, k=_kind: _show_area_buttons(k))
+        _layer.events.mode.connect(lambda event=None, k=_kind: _show_area_buttons(k))
+        _show_area_buttons(_kind)
 
     # ds.sizes["trajectory"], not len(pid_lookup): LazyPidLookup doesn't
     # (and shouldn't) support len() -- it has no reason to know the total

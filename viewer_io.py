@@ -3101,8 +3101,8 @@ def value_filter_mask(values, items):
 class FilteredColumns:
     """A (trajectory, time) array read in column blocks (arr[:, c0:c1]) with the particles that
     fail a filter set to NaN, without copying the whole array: row_mask (trajectory,) bool or
-    None; var_filter (values, items) or None, values (trajectory, time), items from
-    parse_value_filter."""
+    None; var_filter [(values, items), ...] (all must match) or None, values (trajectory, time),
+    items from parse_value_filter."""
 
     def __init__(self, arr, row_mask=None, var_filter=None):
         self.arr, self.row_mask, self.var_filter = arr, row_mask, var_filter
@@ -3113,8 +3113,7 @@ class FilteredColumns:
         keep = np.ones(block.shape, dtype=bool)
         if self.row_mask is not None:
             keep &= self.row_mask[key[0]][:, None]
-        if self.var_filter is not None:
-            values, items = self.var_filter
+        for values, items in self.var_filter or []:
             keep &= value_filter_mask(values[key], items)
         return np.where(keep, block, np.float32(np.nan))
 
