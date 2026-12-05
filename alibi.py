@@ -604,6 +604,7 @@ list_when_used.now = lambda layer: _LIST_NOW[id(layer)]()
 
 
 _CANVAS_STATUS = {}  # id(viewer) -> {line key: text}
+_CANVAS_STATUS_HIDDEN = set()  # id(viewer) while Zen hides the box
 
 
 def set_canvas_status(viewer, key, text):
@@ -620,7 +621,13 @@ def set_canvas_status(viewer, key, text):
     overlay.box = True
     shown = [lines[k] for k in ("particles", "hover") if lines.get(k)]
     overlay.text = "\n".join(shown)
-    overlay.visible = bool(shown)
+    overlay.visible = bool(shown) and id(viewer) not in _CANVAS_STATUS_HIDDEN
+
+
+def hide_canvas_status(viewer, hidden):
+    """hide (Zen) or show again the bottom-left text box"""
+    (_CANVAS_STATUS_HIDDEN.add if hidden else _CANVAS_STATUS_HIDDEN.discard)(id(viewer))
+    viewer.canvas.overlays.text.visible = not hidden and any(_CANVAS_STATUS.get(id(viewer), {}).values())
 
 
 def _setup_hover_readout(viewer, hover_layers):
@@ -5262,7 +5269,7 @@ LAND_3D_COLORS = [[0.93, 0.85, 0.55, 1.0], [0.72, 0.55, 0.30, 1.0], [0.45, 0.30,
 
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
               get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None,
-              on_switched=None):
+              on_switched=None, particles_wanted=lambda: True):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
     exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
@@ -5273,6 +5280,10 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     points3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
                                     face_color="yellow", border_width=0)
     layers.append(points3d)
+    # the map's trajectories (a Vectors layer, which napari fails to draw in 3D) at the surface: set_paths
+    paths3d = napari.layers.Vectors(np.empty((0, 2, 3)), name="trajectories 3D", edge_color=[1.0, 1.0, 0.0, 0.5],
+                                    vector_style="line", edge_width=1.0)
+    layers.append(paths3d)
     extent_m, deep_m, sea_grid = None, None, None
     seafloor, coarse, coarse_index, detail_layer = None, None, None, [None]
     try:
@@ -5337,6 +5348,8 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
 
     def _scale(value):
         for layer in layers:
+            if layer is paths3d:  # at depth 0 anyway; stretched, napari's upright half of each line hangs down
+                continue
             layer.scale = (value * (relief_factor if layer.name == "land relief" else 1), 1, 1)
     box.valueChanged.connect(_scale)
     _scale(exag)
@@ -5447,7 +5460,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             log(f"3D: switching to {'3D' if on else '2D'}")
             # added once and then only hidden in 2D: removing them crashed napari (segmentation fault)
             for layer in layers:
-                layer.visible = on
+                layer.visible = on and (layer is not points3d or particles_wanted())
                 if on and layer not in viewer.layers:
                     viewer.add_layer(layer)
                     if layer is points3d:
@@ -5562,6 +5575,15 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     # colours changed without a frame change (Color by, selection)
     points_layer.events.face_color.connect(lambda event=None: update(get_current_t_index()))
     _on_ndisplay()  # built after the switch to 3D: show it now
+
+    def set_paths(segments, width=None):
+        """the map's trajectory segments, (n, 2, 2) row/col start and offset, drawn at depth 0"""
+        segments = np.asarray(segments, dtype=float).reshape(-1, 2, 2)
+        paths3d.data = np.concatenate([np.zeros(segments.shape[:2] + (1,)), segments], axis=-1)
+        if width is not None:
+            paths3d.edge_width = width
+    update.set_paths = set_paths
+    update.points3d = points3d
     return update
 
 
@@ -5667,7 +5689,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     buttons = QHBoxLayout()
     draw_btn = QPushButton("Draw transect")
     draw_btn.setToolTip("Click the transect's points on the map, double-click the last one. Drag its points "
-                        "afterwards with the layer's vertex tool")
+                        "afterwards with the layer's vertex tool. From the 3D view it switches to the map first")
     clear_btn = QPushButton("Clear")
     buttons.addWidget(draw_btn)
     buttons.addWidget(clear_btn)
@@ -5966,6 +5988,10 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         update()
 
     def _on_draw():
+        if viewer.dims.ndisplay == 3:  # napari draws shapes on the map only: back to it, then draw
+            viewer.dims.ndisplay = 2
+            QTimer.singleShot(300, _on_draw)
+            return
         dock.setVisible(True)
         list_when_used.now(line_layer)
         if viewer.layers.selection.active is not line_layer:
@@ -7674,11 +7700,17 @@ def main():
     _neighbor_poll_timer.timeout.connect(poll_neighbor_queue)
     _neighbor_poll_timer.start(100)
 
+    view_3d = [None]  # the 3D view's update(t_index), with .set_paths and .points3d, once built
+
     def _build_3d(view=None):
-        update_frame.after.append(_setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
-                                            get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
-                                            redraw=lambda: update_frame(get_current_t_index()), land=land,
-                                            view=view, on_switched=_switched_3d))
+        view_3d[0] = _setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
+                               get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
+                               redraw=lambda: update_frame(get_current_t_index()), land=land, view=view,
+                               on_switched=_switched_3d,
+                               particles_wanted=lambda: view_control.buttons["Particles"].isChecked())
+        update_frame.after.append(view_3d[0])
+        QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
+        view_3d[0].points3d.events.visible.connect(lambda event: view_control.sync())
     update_transect = _setup_transect(viewer, frames, projection, points_layer, get_current_rows,
                                       get_current_t_index, add_dock, time_labels, viewer_io.species_names(ds),
                                       args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter()))
@@ -7847,6 +7879,7 @@ def main():
                 widget.hide()
             for layer in zen["layers"]:
                 layer.visible = False
+            hide_canvas_status(viewer, True)
             main_window.showFullScreen()
             log("zen: on")
 
@@ -7865,6 +7898,7 @@ def main():
                 widget.show()
             for layer in zen["layers"]:
                 layer.visible = True
+            hide_canvas_status(viewer, False)
             log("zen: off")
 
     view_control.zen.clicked.connect(lambda: _set_zen(True))
@@ -8044,6 +8078,11 @@ def main():
         many_paths_layer.data = np.empty((0, 2, 2))
         set_selected(None)
 
+    def _paths_to_3d(event=None):  # the same trajectories at the surface of the 3D view
+        if view_3d[0] is not None:
+            view_3d[0].set_paths(many_paths_layer.data, many_paths_layer.edge_width)
+    many_paths_layer.events.data.connect(_paths_to_3d)
+
     seed_filter_control = SeedFilterControl(_on_seed_filter, _on_draw, _on_clear_areas,
                                             workers=args.start_workers, has_workers="pid_worker" in ds.variables)
     paths_btn = view_control.buttons["Trajectories"]
@@ -8059,9 +8098,14 @@ def main():
     view_control.max_changed = _redraw_paths
     seed_filter_control.after_apply = _redraw_paths  # the paths follow the filter
 
-    # particles: the map's layer, which the 3D view hides and shows again; the button keeps the choice
+    # particles: the map's layer in 2D, the 3D view's own in 3D (the map's hidden there); the button keeps
+    # the choice across the switches
     switching = [False]
-    view_control.bind("Particles", lambda on: setattr(points_layer, "visible", on), lambda: points_layer.visible,
+
+    def _particles_layer():
+        return view_3d[0].points3d if viewer.dims.ndisplay == 3 and view_3d[0] is not None else points_layer
+    view_control.bind("Particles", lambda on: setattr(_particles_layer(), "visible", on),
+                      lambda: _particles_layer().visible,
                       lambda f: points_layer.events.visible.connect(
                           lambda event: None if switching[0] or viewer.dims.ndisplay == 3 else f()))
     particles_btn = view_control.buttons["Particles"]
@@ -8072,18 +8116,11 @@ def main():
         points_layer.visible = particles_btn.isChecked()
         switching[0] = False
 
-    def _paths_in_3d(event=None):  # the 3D view has its own particles and no trajectories: the map's wait
-        in_3d = viewer.dims.ndisplay == 3
-        for name, btn in (("Trajectories", paths_btn), ("Particles", particles_btn)):
-            btn.setEnabled(not in_3d)
-            btn.setToolTip(f"{name} on the map only (2D)" if in_3d else ViewControl.TIPS[name])
-        view_control.max_paths.setEnabled(not in_3d)
-        view_control.max_particles.setEnabled(not in_3d)
-        if not in_3d and event is not None:
+    def _particles_after_switch(event=None):  # back on the map: its particles as the button says
+        if viewer.dims.ndisplay != 3:
             switching[0] = True
             QTimer.singleShot(200, _particles_back)
-    viewer.dims.events.ndisplay.connect(_paths_in_3d)
-    _paths_in_3d()
+    viewer.dims.events.ndisplay.connect(_particles_after_switch)
     # one Filter panel: the variable filters above the start / passing one
     filter_panel = QWidget()
     _filter_layout = QVBoxLayout(filter_panel)
