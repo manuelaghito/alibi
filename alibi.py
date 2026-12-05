@@ -51,7 +51,7 @@ from qtpy.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer  # noqa: E402
 from qtpy.QtWidgets import (  # noqa: E402
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QPushButton, QDoubleSpinBox, QComboBox,
     QCheckBox, QListWidget, QSizePolicy, QApplication, QLineEdit, QSpinBox,
-    QMessageBox, QProgressBar, QFileDialog, QGridLayout, QAbstractSpinBox,
+    QMessageBox, QProgressBar, QFileDialog, QGridLayout,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
@@ -2299,10 +2299,18 @@ class DepthFilterControl(QWidget):
 
 
 class ViewControl(QWidget):
-    """One row of toggles for the ways to look at the run: the 3D view, the trajectories of the filtered
-    particles (at most N), and the Transect and Particle inspector panels. bind() connects each one."""
+    """Toggles for the panels (Playback, Color by, Filter, Concentration) and the ways to look at the run:
+    the 3D view, the trajectories of the filtered particles (at most N), and the Transect and Particle
+    inspector panels. bind() connects each one; an unbound one stays greyed out."""
 
-    TIPS = {"3D": "Switch between the map and the 3D view: particles at their depth over the seafloor "
+    ROWS = (("Playback", "Color by", "Filter"), ("Concentration", "Transect", "Inspector"),
+            ("3D", "Particles", "Trajectories"))
+    TIPS = {"Playback": "The Playback panel: time slider, play, speed",
+            "Color by": "The Color by panel: colour the particles by a variable",
+            "Filter": "The Filter panel: a variable filter, a depth band, start and passing areas",
+            "Concentration": "The Concentration panel: concentration maps, their grid and period",
+            "Particles": "Show or hide the particles on the map",
+            "3D": "Switch between the map and the 3D view: particles at their depth over the seafloor "
                   "(as napari's 2D/3D button)",
             "Trajectories": "The paths of the filtered particles (Filter panel), at most the number below",
             "Transect": "The Transect panel: particles and concentration along a line drawn on the map",
@@ -2311,32 +2319,50 @@ class ViewControl(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         layout = QVBoxLayout(self)
-        row = QHBoxLayout()
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(4)
         self.buttons = {}
-        for name, tip in self.TIPS.items():
-            btn = QPushButton(name)
-            btn.setCheckable(True)
-            btn.setEnabled(False)  # until bound
-            btn.setToolTip(tip)
-            btn.setMinimumWidth(0)
-            row.addWidget(btn)
-            self.buttons[name] = btn
-        layout.addLayout(row)
-        paths_row = QHBoxLayout()
-        paths_row.addWidget(QLabel("trajectories at most"))
-        self.max_paths = QSpinBox()
-        self.max_paths.setRange(1, 1_000_000)
-        self.max_paths.setSingleStep(1000)
-        self.max_paths.setGroupSeparatorShown(False)
-        self.max_paths.setValue(5000)
-        self.max_paths.setKeyboardTracking(False)  # +/- (or Enter after typing) redraws, once the clicks pause
-        self.max_paths.setToolTip("A random sample of the filtered particles when there are more")
-        paths_row.addWidget(self.max_paths)
-        paths_row.addStretch()
-        layout.addLayout(paths_row)
+        for row, names in enumerate(self.ROWS):
+            for col, name in enumerate(names):
+                btn = QPushButton(name)
+                btn.setCheckable(True)
+                btn.setEnabled(False)  # until bound
+                btn.setToolTip(self.TIPS[name])
+                btn.setMinimumWidth(0)
+                grid.addWidget(btn, row, col)
+                self.buttons[name] = btn
+        self.max_changed = None  # called when the maximum below has changed
+        # max [-] 5000 [+] under the Trajectories button
+        self.max_paths = _StepBox(5000, step="log", fast=None, lo=1, hi=1_000_000,
+                                  tooltip="At most this many trajectories (a random sample of the filtered "
+                                          "particles when there are more)",
+                                  on_change=lambda _v: self.max_changed and self.max_changed(),
+                                  width_text="0000", button_width=20, label="max")
+        grid.addWidget(self.max_paths, len(self.ROWS), self.ROWS[-1].index("Trajectories"))
+        # and under Particles: at most this many drawn while playing (--max-particles-playing)
+        self.max_particles_changed = None  # called with the new maximum
+        self.max_particles = _StepBox(50000, step="log", fast=None, lo=100, hi=10_000_000,
+                                      tooltip="At most this many particles drawn while playing (a random "
+                                              "sample; all of them when paused)",
+                                      on_change=lambda v: self.max_particles_changed and self.max_particles_changed(v),
+                                      width_text="0000", button_width=20, label="max")
+        grid.addWidget(self.max_particles, len(self.ROWS), self.ROWS[-1].index("Particles"))
+        # columns of equal width
+        width = max([self.max_paths.minimumSizeHint().width(), self.max_particles.minimumSizeHint().width()]
+                    + [b.sizeHint().width() for b in self.buttons.values()])
+        for c in range(len(self.ROWS[0])):
+            grid.setColumnStretch(c, 1)
+            grid.setColumnMinimumWidth(c, width)
+        layout.addLayout(grid)
         self.status = QLabel("")
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        self._follows = []
+
+    def sync(self):
+        """every bound button to its view's state (after the start-up layout, which shows panels late)"""
+        for follow in self._follows:
+            follow()
 
     def bind(self, name, set_on, is_on, changed=None, on_text=None):
         """button `name` calls set_on(on) when pressed; changed: a signal/event connect function after which
@@ -2358,6 +2384,7 @@ class ViewControl(QWidget):
                 btn.setChecked(bool(is_on()))
                 btn.blockSignals(False)
                 _label()
+        self._follows.append(_follow)
         if changed is not None:
             changed(_follow)
 
@@ -5463,46 +5490,79 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
 
 class _StepBox(QWidget):
     """[-] value [+]: a click steps by `step`, quick clicks (within 0.4 s of the last) by `fast`, to a multiple
-    of it; the value can also be typed. on_change(value) is called once the clicking or typing stops."""
+    of it (step="log": one significant digit, ... 800 900 1000 2000 ...); the value can also be typed (Enter or leaving the field). on_change(value) is called once the
+    clicking or typing stops; set_value(value) changes it without calling on_change.
+    A plain text field, not a spin box: napari's style sheet left a spin box without arrows no room for text."""
 
-    def __init__(self, value, *, step, fast, lo, hi, decimals=0, suffix="", tooltip="", on_change):
+    def __init__(self, value, *, step, fast, lo, hi, decimals=0, suffix="", tooltip="", on_change,
+                 width_text=None, button_width=26, label=None):
         super().__init__()
-        self.step, self.fast, self._last = step, fast, 0.0
+        self.step, self.fast, self.lo, self.hi, self._last = step, fast, lo, hi, 0.0
+        self.decimals, self.suffix = decimals, suffix
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(2)
-        self.box = QDoubleSpinBox()
-        self.box.setDecimals(decimals)
-        self.box.setRange(lo, hi)
-        self.box.setSuffix(suffix)
-        self.box.setValue(value)
-        self.box.setButtonSymbols(QAbstractSpinBox.NoButtons)
-        self.box.setKeyboardTracking(False)  # typed values count on Enter or leaving the box
-        self.box.setToolTip(tooltip)
-        self.box.setFixedWidth(72)
-        self.box.setAlignment(Qt.AlignRight)
+        if label:
+            row.addWidget(QLabel(label))
+        self.field = QLineEdit()
+        self.field.setAlignment(Qt.AlignCenter)
+        self.field.setToolTip(tooltip)
+        longest = width_text or max((self._text(v) for v in (lo, hi)), key=len)  # the field's width
+        self.field.setMinimumWidth(self.field.fontMetrics().horizontalAdvance(longest) + (12 if label else 24))
+        self.field.editingFinished.connect(lambda: self._set(self._parse(), notify=True))
         for sign, text in ((-1, "-"), (1, "+")):
             btn = QPushButton(text)
-            btn.setFixedWidth(26)
-            btn.setToolTip(f"{tooltip}: a click {'-' if sign < 0 else '+'}{step:g}, quick clicks "
+            btn.setFixedWidth(button_width)
+            btn.setToolTip(tooltip if step == "log" else
+                           f"{tooltip}: a click {'-' if sign < 0 else '+'}{step:g}, quick clicks "
                            f"{'-' if sign < 0 else '+'}{fast:g}")
             btn.clicked.connect(lambda _checked=False, sg=sign: self._click(sg))
             row.addWidget(btn)
             if sign < 0:
-                row.addWidget(self.box)
-        settled = _debounce(lambda: on_change(self.box.value()), delay_ms=400)
-        self.box.valueChanged.connect(lambda _v: settled())
+                row.addWidget(self.field)
+        self._settled = _debounce(lambda: on_change(self.value), delay_ms=400)
+        self.value = None
+        self.set_value(value)
+
+    def _text(self, value):
+        return f"{value:.{self.decimals}f}{self.suffix}"
+
+    def _parse(self):
+        try:
+            return float(self.field.text().replace(self.suffix.strip(), "").replace(",", ".").strip())
+        except ValueError:
+            return self.value  # not a number: back to the value before
+
+    def set_value(self, value):
+        self._set(value, notify=False)
+
+    def _set(self, value, notify):
+        value = round(float(np.clip(value, self.lo, self.hi)), self.decimals)
+        if self.decimals == 0:
+            value = int(value)
+        changed = value != self.value
+        self.value = value
+        self.field.setText(self._text(value))
+        if notify and changed:
+            self._settled()
 
     def _click(self, sign):
         now = time.monotonic()
-        value = self.box.value()
-        if now - self._last < 0.4:
+        value = self.value
+        if self.step == "log":  # to the next value with one significant digit
+            if sign > 0:
+                unit = 10.0 ** np.floor(np.log10(max(value, 1)))
+                value = (np.floor(value / unit + 1e-9) + 1) * unit
+            else:
+                unit = 10.0 ** np.floor(np.log10(max(value - 1, 1)))
+                value = (np.ceil(value / unit - 1e-9) - 1) * unit
+        elif now - self._last < 0.4:
             value = (np.floor(value / self.fast + 1e-9) + 1) * self.fast if sign > 0 \
                 else (np.ceil(value / self.fast - 1e-9) - 1) * self.fast
         else:
             value += sign * self.step
         self._last = now
-        self.box.setValue(value)
+        self._set(value, notify=True)
 
 
 def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, get_current_t_index,
@@ -5823,9 +5883,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
                 state["new"] = False
                 width_km = float(np.clip(round(0.05 * state["geom"]["cum"][-1] / 100) / 10, 0.1, 50.0))
                 state["width"] = width_km * 1000.0
-                width_box.box.blockSignals(True)
-                width_box.box.setValue(width_km)
-                width_box.box.blockSignals(False)
+                width_box.set_value(width_km)
         except Exception:
             import traceback
             log(f"transect failed:\n{traceback.format_exc()}")
@@ -5844,11 +5902,6 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
 
     def _on_clear():
         line_layer.data = []
-
-    def _set_box(box, value):
-        box.box.blockSignals(True)
-        box.box.setValue(value)
-        box.box.blockSignals(False)
 
     def _on_save():
         if not len(line_layer.data):
@@ -5889,11 +5942,11 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         props = feature.get("properties") or {}
         if "band_width_km" in props:
             state["width"] = float(np.clip(float(props["band_width_km"]), 0.1, 50.0)) * 1000
-            _set_box(width_box, state["width"] / 1000)
+            width_box.set_value(state["width"] / 1000)
         for axis in cells:
             if f"cells_{axis}" in props:
                 cells[axis] = int(np.clip(int(props[f"cells_{axis}"]), 2, 500))
-                _set_box(cell_boxes[axis], cells[axis])
+                cell_boxes[axis].set_value(cells[axis])
         state["new"] = False  # keep the saved band width
         row, col = to_display_xy(coords[:, 0], coords[:, 1], projection)
         list_when_used.now(line_layer)
@@ -6224,7 +6277,9 @@ def main():
         (layer list/controls), so hiding a panel packs ours up instead of leaving empty space in
         them. A column with only our docks is left to Qt."""
         from qtpy.QtWidgets import QDockWidget
-        main_window = viewer.window._qt_window
+        main_window = getattr(viewer.window, "_qt_window", None)
+        if main_window is None:  # the window closing: its panels hide
+            return
         for area in (Qt.LeftDockWidgetArea, Qt.RightDockWidgetArea):
             docks = [d for d in main_window.findChildren(QDockWidget) if d.isVisible() and not d.isFloating()
                      and main_window.dockWidgetArea(d) == area]
@@ -6236,11 +6291,23 @@ def main():
             sizes.update({d: rest // len(others) for d in others})
             main_window.resizeDocks(docks, [sizes[d] for d in docks], Qt.Vertical)
 
+    def _widen(dock):
+        """a right-hand panel that appears: about a third of the window wide (narrower ones only)"""
+        main_window = getattr(viewer.window, "_qt_window", None)
+        if (main_window is None or not dock.isVisible() or dock.isFloating()
+                or main_window.dockWidgetArea(dock) != Qt.RightDockWidgetArea):
+            return
+        width = main_window.width() // 3
+        if dock.width() < 0.9 * width:
+            main_window.resizeDocks([dock], [width], Qt.Horizontal)
+
     def add_dock(widget, *, name, area, visible=True):
         dock = viewer.window.add_dock_widget(widget, name=name, area=area, menu=window_menu)
         dock.setVisible(visible)
+        dock.setProperty("alibi_shown_at_start", visible)
         our_docks.append(dock)
         dock.visibilityChanged.connect(lambda _visible: QTimer.singleShot(0, _fit_docks))
+        dock.visibilityChanged.connect(lambda visible: visible and QTimer.singleShot(0, lambda: _widen(dock)))
         return dock
 
     # Every layer below goes through to_display_xy(lon, lat, projection),
@@ -7064,6 +7131,9 @@ def main():
     inspector = ParticleInspectorWidget(available_vars, viewer_io.TIMESERIES_VARS,
                                          velocity_panel_enabled=_velocity_panel_enabled)
     view_control = ViewControl()
+
+    def bind_dock(name, dock):  # the View panel's button `name` shows and hides this panel
+        view_control.bind(name, dock.setVisible, dock.isVisible, dock.visibilityChanged.connect)
     add_dock(view_control, name="View", area="left")
     inspector_dock = add_dock(inspector, name="Particle inspector", area="right")
     # Hidden until a particle or concentration cell is actually selected
@@ -7072,6 +7142,7 @@ def main():
     # permanent screen space wasn't wanted by default.
     inspector._dock_widget = inspector_dock
     inspector_dock.setVisible(False)
+    inspector_dock.setProperty("alibi_shown_at_start", False)
 
     # Background fetch for the inspector's "current speed/direction"
     # panel, when x_sea_water_velocity/y_sea_water_velocity aren't
@@ -7290,7 +7361,7 @@ def main():
             land=("grid" if args.land in ("auto", GRID_LAND.get(args.grid))
                   else args.land if args.land in GRID_LAND else args.coastline),
         )
-        add_dock(conc_panel, name="Concentration", area="left")
+        bind_dock("Concentration", add_dock(conc_panel, name="Concentration", area="left", visible=False))
         if update_concentration.startup is not None:
             # the --conc-period/--grid/--zlevels concentration asked for on the command line
             startup_settings = dict(conc_panel.settings(), depth_range=None, **update_concentration.startup)
@@ -7299,6 +7370,7 @@ def main():
     # reasoning/pattern as inspector_dock above).
     cell_ranking_widget._dock_widget = cell_ranking_dock
     cell_ranking_dock.setVisible(False)
+    cell_ranking_dock.setProperty("alibi_shown_at_start", False)
     # below the inspector, not a tab behind it: a shift+click shows the ranking and its particles together
     viewer.window._qt_window.splitDockWidget(inspector_dock, cell_ranking_dock, Qt.Vertical)
 
@@ -7531,7 +7603,7 @@ def main():
                                                                  set_color_by.get_depth()))
     update_frame.after.append(update_transect)
     for _name, _dock in (("Transect", update_transect.dock), ("Inspector", inspector_dock)):
-        view_control.bind(_name, _dock.setVisible, _dock.isVisible, _dock.visibilityChanged.connect)
+        bind_dock(_name, _dock)
     view_control.bind("3D", lambda on: setattr(viewer.dims, "ndisplay", 3 if on else 2),
                       lambda: viewer.dims.ndisplay == 3, viewer.dims.events.ndisplay.connect, on_text="2D")
     if args.three_d is not None:
@@ -7564,7 +7636,7 @@ def main():
         viewer.dims.events.ndisplay.connect(_lazy_3d, position="first")
     time_control = TimeControl(frames.n_time, time_labels, on_frame_changed, on_stop=_on_play_stop)
     time_control_box[0] = time_control
-    add_dock(time_control, name="Playback", area="left")
+    bind_dock("Playback", add_dock(time_control, name="Playback", area="left"))
 
     # Click anywhere on the inspector plot -> jump playback to that time,
     # same effect as dragging the TimeControl slider (requested
@@ -7645,9 +7717,10 @@ def main():
                 return False
             if event.modifiers() & ~Qt.KeypadModifier:
                 return False
-            main_window = viewer.window._qt_window
+            main_window = getattr(viewer.window, "_qt_window", None)
             focus = QApplication.focusWidget()
-            if QApplication.activePopupWidget() is not None or QApplication.activeWindow() is not main_window:
+            if (main_window is None or QApplication.activePopupWidget() is not None
+                    or QApplication.activeWindow() is not main_window):
                 return False
             if isinstance(focus, (QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit)) or (
                     focus is not None and isinstance(focus.parent(), QAbstractSpinBox)):
@@ -7668,7 +7741,7 @@ def main():
     # picking one of the lazy ones is exactly what triggers loading it
     # (see set_color_by's frames.ensure_loaded call).
     color_by_control = ColorByControl(extra_vars, set_color_by)
-    add_dock(color_by_control, name="Color by", area="left")
+    bind_dock("Color by", add_dock(color_by_control, name="Color by", area="left", visible=False))
     filter_by_control = FilterByControl(extra_vars, set_color_by.set_filter, set_color_by.value_range)
     for upd in (update_concentration, *extra_conc_updates):
         upd.particle_filter = lambda: (frames.row_mask, set_color_by.get_filter())
@@ -7812,20 +7885,38 @@ def main():
 
     def _set_paths(on):
         if on:
-            view_control.status.setText(_on_show_paths(view_control.max_paths.value()))
+            view_control.status.setText(_on_show_paths(view_control.max_paths.value))
         else:
             _on_hide_paths()
             view_control.status.setText("")
     view_control.bind("Trajectories", _set_paths, paths_btn.isChecked)
     _redraw_paths = _debounce(lambda: paths_btn.isChecked() and _set_paths(True), delay_ms=300)
-    view_control.max_paths.valueChanged.connect(lambda _value: _redraw_paths())
+    view_control.max_changed = _redraw_paths
     seed_filter_control.after_apply = _redraw_paths  # the paths follow the filter
 
-    def _paths_in_3d(event=None):  # the 3D view draws no trajectories: the button waits for the map
+    # particles: the map's layer, which the 3D view hides and shows again; the button keeps the choice
+    switching = [False]
+    view_control.bind("Particles", lambda on: setattr(points_layer, "visible", on), lambda: points_layer.visible,
+                      lambda f: points_layer.events.visible.connect(
+                          lambda event: None if switching[0] or viewer.dims.ndisplay == 3 else f()))
+    particles_btn = view_control.buttons["Particles"]
+    view_control.max_particles.set_value(args.max_particles_playing or view_control.max_particles.hi)
+    view_control.max_particles_changed = lambda v: setattr(args, "max_particles_playing", int(v))
+
+    def _particles_back():  # after the 3D view's own switch back to the map
+        points_layer.visible = particles_btn.isChecked()
+        switching[0] = False
+
+    def _paths_in_3d(event=None):  # the 3D view has its own particles and no trajectories: the map's wait
         in_3d = viewer.dims.ndisplay == 3
-        paths_btn.setEnabled(not in_3d)
-        paths_btn.setToolTip("Trajectories are drawn on the map only (2D)" if in_3d
-                             else ViewControl.TIPS["Trajectories"])
+        for name, btn in (("Trajectories", paths_btn), ("Particles", particles_btn)):
+            btn.setEnabled(not in_3d)
+            btn.setToolTip(f"{name} on the map only (2D)" if in_3d else ViewControl.TIPS[name])
+        view_control.max_paths.setEnabled(not in_3d)
+        view_control.max_particles.setEnabled(not in_3d)
+        if not in_3d and event is not None:
+            switching[0] = True
+            QTimer.singleShot(200, _particles_back)
     viewer.dims.events.ndisplay.connect(_paths_in_3d)
     _paths_in_3d()
     # one Filter panel: the variable filter above the start / passing one, one Apply / Clear all
@@ -7840,7 +7931,7 @@ def main():
     _filter_layout.addWidget(filter_by_control)
     _filter_layout.addWidget(depth_filter_control)
     _filter_layout.addWidget(seed_filter_control)
-    add_dock(filter_panel, name="Filter", area="left")
+    bind_dock("Filter", add_dock(filter_panel, name="Filter", area="left", visible=False))
     for _layer in area_layers.values():
         _changed = _make_area_changed(_layer)
         _layer.events.data.connect(lambda event=None, f=_changed: f())
@@ -7896,10 +7987,15 @@ def main():
         QTimer.singleShot(500, _check)
 
     QTimer.singleShot(500, _maximize)
-    # napari's layer controls start hidden (Window menu > layer controls); after the window has
+    # napari's layer controls and layer list start hidden (Window menu); after the window has
     # restored its saved layout
-    QTimer.singleShot(600, lambda: viewer.window._qt_viewer.dockLayerControls.setVisible(False))
+    QTimer.singleShot(600, lambda: (viewer.window._qt_viewer.dockLayerControls.setVisible(False),
+                                    viewer.window._qt_viewer.dockLayerList.setVisible(False)))
+    # our panels as they start, whatever napari's saved window state closed in the last session
+    QTimer.singleShot(600, lambda: [dock.setVisible(True) for dock in our_docks
+                                    if dock.property("alibi_shown_at_start") and not dock.isFloating()])
     QTimer.singleShot(1000, _fit_docks)
+    QTimer.singleShot(1200, view_control.sync)
     # after the start-up layout (maximize, docks) settles, so the first view stays centred
     QTimer.singleShot(1500, lambda: keep_view_on_resize(viewer))
     if args.sprite and "opendrift_class" not in ds.attrs:

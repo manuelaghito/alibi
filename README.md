@@ -184,7 +184,7 @@ A few more options are for particular data sets and run setups; see
 ## Land layers
 
 Chosen with `--land` (default `auto`, see above); the others listed there are built as
-hidden layers to switch on in the layer list.
+hidden layers to switch on in the layer list (hidden at start: Window menu > layer list).
 
 - **land (GSHHG)** / **land (OSM)**: roaring-landmask's coastline, the one OpenDrift's
   auto landmask uses (GSHHG) or OpenStreetMap's (finer).
