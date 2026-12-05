@@ -2291,6 +2291,20 @@ class FilterByControl(QWidget):
             edit.setStyleSheet(FILTER_IN_USE_STYLE if used else "")
 
 
+def _zen_icon(size=64):
+    """icons/zen.svg (Streamline, CC BY 4.0) with its black outline light, for napari's dark theme"""
+    from qtpy.QtCore import QByteArray
+    from qtpy.QtGui import QIcon, QPainter, QPixmap
+    from qtpy.QtSvg import QSvgRenderer
+    svg = (Path(__file__).parent / "icons" / "zen.svg").read_text().replace("#191919", "#e1e4e8")
+    pixmap = QPixmap(size, size)
+    pixmap.fill(Qt.transparent)
+    painter = QPainter(pixmap)
+    QSvgRenderer(QByteArray(svg.encode())).render(painter)
+    painter.end()
+    return QIcon(pixmap)
+
+
 class ViewControl(QWidget):
     """Toggles for the panels (Playback, Color by, Filter, Concentration) and the ways to look at the run:
     the 3D view, the trajectories of the filtered particles (at most N), and the Transect and Particle
@@ -2346,6 +2360,13 @@ class ViewControl(QWidget):
         for c in range(len(self.ROWS[0])):
             grid.setColumnStretch(c, 1)
             grid.setColumnMinimumWidth(c, width)
+        self.zen = QPushButton()
+        self.zen.setIcon(_zen_icon())
+        self.zen.setIconSize(QSize(22, 22))
+        self.zen.setFixedSize(32, 28)
+        self.zen.setToolTip("Zen: only the map, full screen, every panel, the menus and the status bar hidden. "
+                            "F11 too; Esc or F11 back. Space plays and pauses, the arrows step")
+        grid.addWidget(self.zen, len(self.ROWS), 0, Qt.AlignLeft | Qt.AlignVCenter)  # under 3D
         layout.addLayout(grid)
         self.status = QLabel("")
         self.status.setWordWrap(True)
@@ -7807,6 +7828,69 @@ def main():
 
     _arrow_filter = _ArrowStepFilter(time_control)
     QApplication.instance().installEventFilter(_arrow_filter)
+
+    # Zen: only the map, full screen; what was shown comes back as it was
+    zen = {"on": False}
+
+    def _set_zen(on):
+        from qtpy.QtWidgets import QDockWidget
+        main_window = getattr(viewer.window, "_qt_window", None)
+        if main_window is None or on == zen["on"]:
+            return
+        zen["on"] = on
+        if on:
+            zen["docks"] = [d for d in main_window.findChildren(QDockWidget) if d.isVisible()]
+            zen["bars"] = [b for b in (main_window.menuBar(), main_window.statusBar()) if b.isVisible()]
+            zen["layers"] = [layer for layer in viewer.layers if layer.name.startswith("transect") and layer.visible]
+            zen["full"] = main_window.isFullScreen()
+            for widget in zen["docks"] + zen["bars"]:
+                widget.hide()
+            for layer in zen["layers"]:
+                layer.visible = False
+            main_window.showFullScreen()
+            log("zen: on")
+
+            def _notice():  # once full screen: napari places it in the window's corner as it is then
+                try:
+                    from napari.utils.notifications import show_info
+                    show_info("Zen: Esc or F11 to leave; Space plays, the arrows step")
+                except Exception:
+                    pass
+            QTimer.singleShot(500, _notice)
+        else:
+            if not zen["full"]:
+                main_window.showNormal()
+                main_window.showMaximized()
+            for widget in zen["docks"] + zen["bars"]:
+                widget.show()
+            for layer in zen["layers"]:
+                layer.visible = True
+            log("zen: off")
+
+    view_control.zen.clicked.connect(lambda: _set_zen(True))
+
+    class _ZenKeys(QObject):
+        """F11 in and out of Zen, Esc out; in Zen Space plays and pauses. Not while typing in a field."""
+
+        def eventFilter(self, obj, event):
+            if event.type() != QEvent.KeyPress or event.isAutoRepeat():
+                return False
+            key = event.key()
+            if key not in (Qt.Key_F11, Qt.Key_Escape, Qt.Key_Space) or (key != Qt.Key_F11 and not zen["on"]):
+                return False
+            main_window = getattr(viewer.window, "_qt_window", None)
+            if main_window is None or QApplication.activeWindow() is not main_window:
+                return False
+            if key == Qt.Key_Space and isinstance(QApplication.focusWidget(), (QLineEdit, QAbstractSpinBox)):
+                return False
+            if key == Qt.Key_Space:
+                time_control.stop() if time_control.is_playing() else time_control.play()
+            else:
+                _set_zen(key == Qt.Key_F11 and not zen["on"])
+            return True
+
+    _zen_keys = _ZenKeys(time_control)
+    QApplication.instance().installEventFilter(_zen_keys)
 
     # extra_vars (every available variable), not frames.extra.keys() (only
     # the few loaded eagerly) -- the dropdown must show the full set since
