@@ -3585,6 +3585,7 @@ def build_concentration_mesh_stack(
                         for name, spec in products.items()}
         for c0 in range(col_start[p0], col_start[p1], max_cols):
             c1 = min(c0 + max_cols, col_start[p1])
+            _progress(0.2 + 0.75 * done, "adding up mass per cell")  # also where an abort stops it
             cell_idx, z_f, mass_f, specie_f, col_f = _assign_block(c0, c1)
             if products:
                 sp_f = np.clip(specie_f, 0, nspecies - 1)
@@ -3629,6 +3630,7 @@ def build_concentration_mesh_stack(
                     ).reshape(p1 - p0, n_quads)
             done += work_done[c1] - work_done[c0]
             _progress(0.2 + 0.75 * done, "adding up mass per cell")
+        _progress(0.2 + 0.75 * done, "concentration of the periods")
         mass_grid /= snap_counts[p0:p1, None, None, None]
         for name, pm in product_mass.items():
             pm /= snap_counts[p0:p1].reshape(-1, *[1] * (pm.ndim - 1))

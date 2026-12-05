@@ -126,7 +126,7 @@ python alibi.py run.nc --start 2023-06-01 --end 2023-06-30 --output-step 6 --eve
 | `--conc-res-km` | Cell size of `--grid auto` (default: ~250 cells across) |
 | `--zlevels`, `--no-surface-only` | Depth band boundaries (default `-50`); by default only the top band is shown |
 | `--weights FILE` | Per-particle factor on the concentration (`.npy` or text, one value per trajectory) |
-| `--conc-scale` | `log` (default, 4 decades below the max, empty cells transparent) or `linear`; also a checkbox in the Concentration panel |
+| `--conc-scale` | `log` (default, 4 decades below the max, empty cells transparent) or `linear`; also the Concentration panel's "colours" choice |
 | `--show-water-concentration`, `--show-sediment-concentration` | Add these layers to the layer list (computed anyway for the cell ranking) |
 | `--extra-grids`, `--sync-colorscale` | Also bin on other grids, as extra layers; optionally on one shared colour scale |
 | `--rank-window`, `--rank-top` | Shift+click ranking over the whole run (`all`) or the period shown (`period`); how many particles to list |
@@ -234,7 +234,7 @@ Without either, there are no arrows.
 
 Concentrations often span several orders of magnitude, so by default the layers are
 coloured on a log10 scale spanning 4 factors of 10 below the max, with empty cells
-transparent; `--conc-scale linear` or the Concentration panel's checkbox switches to a
+transparent; `--conc-scale linear` or the Concentration panel's "colours" choice switches to a
 linear scale. The colorbar shows real values either way. Colormap, gamma and limits are
 adjustable per layer in napari's layer controls.
 

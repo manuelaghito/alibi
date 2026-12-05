@@ -1055,8 +1055,8 @@ def parse_args():
                         "'instantaneous' recomputes from the particle positions every frame.")
     p.add_argument("--conc-scale", choices=("log", "linear"), default="log",
                    help=f"Colour scale of the concentration layers: 'log' (default; {LOG_DECADES} factors of "
-                        "10 below the max, empty cells transparent) or 'linear'. Also a checkbox in the "
-                        "Concentration panel.")
+                        "10 below the max, empty cells transparent) or 'linear'. Also the Concentration "
+                        "panel's colours choice.")
     p.add_argument("--mode", dest="conc_period", default=argparse.SUPPRESS, help=argparse.SUPPRESS,
                    choices=("particles", "instantaneous", *PERIOD_MODES))
     p.add_argument("--grid", choices=("auto", "model", "havtrykk", "norkyst", "topaz5"), default=None,
@@ -2527,39 +2527,52 @@ class ConcentrationSettingsWidget(QWidget):
         self._queue = queue.Queue()
         self._abort = threading.Event()
         lay = QVBoxLayout(self)
+        # a form: the settings' names on the left, their controls lined up on the right
         form = QGridLayout()
         form.setColumnStretch(1, 1)
+        form.setVerticalSpacing(4)
         lay.addLayout(form)
+        rows = {}
 
-        form.addWidget(QLabel("Grid"), 0, 0)
+        def add_row(name, widget, tip=None):
+            label = QLabel(name)
+            if tip:
+                label.setToolTip(tip)
+                if isinstance(widget, QWidget):
+                    widget.setToolTip(tip)
+            row = form.rowCount()
+            form.addWidget(label, row, 0)
+            if isinstance(widget, QWidget):
+                form.addWidget(widget, row, 1)
+            else:
+                form.addLayout(widget, row, 1)
+            rows[name] = (label, widget)
+
         self.grid = QComboBox()
         self.grid.addItems(grids)
         self.grid.setCurrentText(grid)
-        form.addWidget(self.grid, 0, 1)
+        add_row("grid", self.grid, "The cells the particles' mass is binned on")
         self.res_km = CellKmBox()
         self.res_km.setRange(0, 1000)
         self.res_km.setDecimals(2)
         self.res_km.setSuffix(" km")
-        self.res_km.setSpecialValueText("auto cells")  # shown for 0
+        self.res_km.setSpecialValueText("auto")  # shown for 0
         self.res_km.setValue(res_km or 0)
-        self.res_km.setToolTip("Cell size of the auto grid; auto cells = ~250 cells across the particles")
-        form.addWidget(self.res_km, 0, 2)
+        add_row("cell size", self.res_km, "Cell size of the auto grid; auto: ~250 cells across the particles")
 
-        form.addWidget(QLabel("Land"), 1, 0)
         self.land = QComboBox()
         self.land.addItem("the grid's", "grid")
         for key, name in viewer_io.COASTLINE_NAMES.items():
             self.land.addItem(name, key)
         if land in GRID_LAND:  # a model's land given with --land, other than the grid's
             self.land.addItem({"norkyst": "Norkyst", "topaz5": "TOPAZ5"}.get(land, land), land)
-        self.land.setToolTip("Land drawn over the concentration: the grid's own land mask, or a coastline "
-                             "(GSHHG ~100 m, OpenStreetMap finer), which is also the auto grid's land. "
-                             "Used at the next Compute")
         self.land.setCurrentIndex(self.land.findData(land))
-        form.addWidget(self.land, 1, 1, 1, 2)
+        add_row("land", self.land, "Land drawn over the concentration: the grid's own land mask, or a coastline "
+                                   "(GSHHG ~100 m, OpenStreetMap finer), which is also the auto grid's land")
 
         def grid_changed(g):
-            self.res_km.setEnabled(g == "auto")
+            for widget in rows["cell size"]:  # only the auto grid has a cell size to choose
+                widget.setVisible(g == "auto")
             own = g in GRID_LAND  # norkyst, topaz5 and model have their own land
             self.land.model().item(0).setEnabled(own)
             if not own and self.land.currentData() == "grid":
@@ -2567,66 +2580,78 @@ class ConcentrationSettingsWidget(QWidget):
         self.grid.currentTextChanged.connect(grid_changed)
         grid_changed(grid)
 
-        form.addWidget(QLabel("Average"), 2, 0)
         self.mode = QComboBox()
         self.mode.addItems(["instantaneous", *PERIOD_MODES])
         self.mode.setCurrentText(mode)
-        form.addWidget(self.mode, 2, 1)
-        if on_log_scale is not None:
-            self.log_scale = QCheckBox("log scale")
-            self.log_scale.setChecked(CONC_SCALE["log"])
-            self.log_scale.setToolTip(f"Colours over {LOG_DECADES} factors of 10 below the max, empty "
-                                      "cells transparent; off: linear. Applies at once.")
-            self.log_scale.toggled.connect(on_log_scale)
-            form.addWidget(self.log_scale, 2, 2)
+        add_row("average", self.mode, "Each frame on its own (instantaneous), or means over periods")
 
-        form.addWidget(QLabel("Depth (m)"), 3, 0)
-        depth_row = QHBoxLayout()
         self.top = QDoubleSpinBox()
         self.bottom = QDoubleSpinBox()
+        depth_row = QHBoxLayout()
+        depth_row.setContentsMargins(0, 0, 0, 0)
         for k, box in enumerate((self.top, self.bottom)):
             box.setRange(0, 11000)
             box.setDecimals(0)
+            box.setSuffix(" m")
             if k:
                 depth_row.addWidget(QLabel("to"))
-            depth_row.addWidget(box)
+            depth_row.addWidget(box, 1)
         self.top.setValue(depth_range[0])
         self.bottom.setValue(depth_range[1] if depth_range[1] is not None else 50)
-        form.addLayout(depth_row, 3, 1)
-        self.to_floor = QCheckBox("to seafloor")
+        self.to_floor = QCheckBox("seafloor")
         self.to_floor.setChecked(depth_range[1] is None)
-        for box in (self.top, self.bottom, self.to_floor):
-            box.setToolTip("Water species in this depth range; sediment species count at any depth")
         self.to_floor.toggled.connect(lambda on: self.bottom.setEnabled(not on))
         self.bottom.setEnabled(depth_range[1] is not None)
-        form.addWidget(self.to_floor, 3, 2)
+        depth_row.addWidget(self.to_floor)
+        depth_tip = "Water species in this depth range; sediment species count at any depth"
+        for box in (self.top, self.bottom, self.to_floor):
+            box.setToolTip(depth_tip)
+        add_row("depth", depth_row, depth_tip)
 
         self._is_sediment = [n.lower().startswith("sed") for n in species]
         self.species = [QCheckBox(name) for name in species]
-        grid = QGridLayout()
-        grid.setSpacing(2)
-        for i, box in enumerate(self.species):
+        for box in self.species:
             box.setChecked(True)
-            grid.addWidget(box, i // 2, i % 2)
         if len(species) > 1:
-            lay.addWidget(QLabel("Species"))
-            lay.addLayout(grid)
-            row = QHBoxLayout()
+            species_box = QVBoxLayout()
+            species_box.setContentsMargins(0, 0, 0, 0)
+            pick_row = QHBoxLayout()
             for label, pick in (("all", lambda sed: True), ("water", lambda sed: not sed),
                                 ("sediment", lambda sed: sed)):
                 button = QPushButton(label)
+                button.setMinimumWidth(0)
                 button.clicked.connect(lambda _=False, pick=pick: self._check(pick))
-                row.addWidget(button)
-            lay.addLayout(row)
+                pick_row.addWidget(button)
+            species_box.addLayout(pick_row)
+            checks = QGridLayout()
+            checks.setSpacing(2)
+            for i, box in enumerate(self.species):
+                checks.addWidget(box, i // 2, i % 2)
+            species_box.addLayout(checks)
+            add_row("species", species_box)
+            rows["species"][0].setAlignment(Qt.AlignLeft | Qt.AlignTop)
 
-        self.only_filtered = QCheckBox("only filtered particles")
-        self.only_filtered.setToolTip("Compute from the particles the Filter by and Start / passing filters "
-                                      "show now (not the Play thinning); press Compute")
-        lay.addWidget(self.only_filtered)
+        self.only_filtered = QPushButton("all particles")
+        self.only_filtered.setCheckable(True)
+        self.only_filtered.toggled.connect(
+            lambda on: self.only_filtered.setText("filtered particles" if on else "all particles"))
+        add_row("particles", self.only_filtered, "All particles, or only those the Filter panel's filters "
+                                                 "show now (not the Play thinning)")
+
+        if on_log_scale is not None:
+            self.log_scale = QComboBox()
+            self.log_scale.addItems(["log", "linear"])
+            self.log_scale.setCurrentIndex(0 if CONC_SCALE["log"] else 1)
+            self.log_scale.currentIndexChanged.connect(lambda i: on_log_scale(i == 0))
+            add_row("colours", self.log_scale, f"log: over {LOG_DECADES} factors of 10 below the max, empty "
+                                               "cells transparent. Applies at once, no Compute needed")
+
         row = QHBoxLayout()
         self.apply_button = QPushButton("Compute")
-        self.apply_button.clicked.connect(lambda: self._abort.set() if self._running else self._start())
+        self.apply_button.setToolTip("Compute the maps with these settings (the colours apply at once)")
+        self.apply_button.clicked.connect(lambda: self._abort_now() if self._running else self._start())
         self._running = False
+        self._status_base, self._eta, self._size_text = "", None, ""
         row.addWidget(self.apply_button)
         self._export, self._export_dir = export, export_dir
         if export is not None:
@@ -2703,11 +2728,11 @@ class ConcentrationSettingsWidget(QWidget):
         self._running = True
         self.apply_button.setText("Abort")
         self._abort.clear()
-        self.progress.setValue(0)
+        self.progress.setRange(0, 0)  # moving to and fro until the first progress report
         self.progress.show()
-        self.status.setText("Starting...")
+        self._status_base = "Starting"
         self._started = time.time()
-        self._size_text = ""
+        self._size_text, self._eta = "", None
         log(f"concentration panel: recomputing with {settings}")
 
         def progress(frac, text):
@@ -2776,7 +2801,25 @@ class ConcentrationSettingsWidget(QWidget):
         threading.Thread(target=work, daemon=True).start()
         self._timer.start(100)
 
+    def _abort_now(self):
+        """stops at the work's next checkpoint (a few seconds at most on a large grid); says so at once"""
+        self._abort.set()
+        self.apply_button.setEnabled(False)
+        self.apply_button.setText("Aborting...")
+        self._status_base, self._eta = "Aborting, after the current step", ""
+        log("concentration panel: abort pressed")
+
+    def _show_running(self):
+        """the status while computing, its dots and seconds moving, so it shows it is working"""
+        elapsed = time.time() - self._started
+        dots = "." * (1 + int(elapsed * 2) % 3)
+        eta = self._eta if self._eta is not None else ""
+        self.status.setText(f"{self._status_base}{dots:<3} {elapsed:.0f} s{eta}"
+                            + (f"\n{self._size_text}" if self._size_text else ""))
+
     def _poll(self):
+        if self._running:
+            self._show_running()
         while True:
             try:
                 msg = self._queue.get_nowait()
@@ -2785,10 +2828,17 @@ class ConcentrationSettingsWidget(QWidget):
             elapsed = time.time() - self._started
             if msg[0] == "progress":
                 frac, text = msg[1], msg[2]
+                if self._abort.is_set():
+                    continue
+                if self.progress.maximum() == 0:
+                    self.progress.setRange(0, 1000)
                 self.progress.setValue(int(1000 * frac))
-                eta = f", ~{elapsed / frac - elapsed:.0f} s left" if frac > 0.15 and elapsed > 3 else ""
-                self.status.setText(f"{text} ({elapsed:.0f} s{eta})"
-                                    + (f"\n{self._size_text}" if self._size_text else ""))
+                self._eta = f", ~{elapsed / frac - elapsed:.0f} s left" if frac > 0.15 and elapsed > 3 else ""
+                if self._running:
+                    self._status_base = text.rstrip(". ")
+                    self._show_running()
+                else:  # an export
+                    self.status.setText(f"{text} ({elapsed:.0f} s{self._eta})")
             elif msg[0] == "size":
                 self._size_text = msg[1]
             elif msg[0] == "exported":
@@ -2798,6 +2848,8 @@ class ConcentrationSettingsWidget(QWidget):
                 if not self._running:
                     self._timer.stop()
             elif msg[0] == "partial":
+                if self._abort.is_set():
+                    continue  # aborting: no more maps to draw on the way
                 if self._queue.qsize() and any(m[0] in ("partial", "done") for m in list(self._queue.queue)):
                     continue  # a newer one is already waiting
                 _, settings, result = msg
@@ -2824,6 +2876,8 @@ class ConcentrationSettingsWidget(QWidget):
                 self._timer.stop()
                 self._running = False
                 self.apply_button.setText("Compute")
+                self.apply_button.setEnabled(True)
+                self.progress.setRange(0, 1000)
                 self.progress.hide()
                 if error == "aborted":
                     log(f"concentration panel: aborted after {elapsed:.1f} s")
@@ -7340,15 +7394,21 @@ def main():
                 if hasattr(upd, "rescale"):
                     upd.rescale()
 
+        if update_concentration.startup is not None:  # the concentration asked for on the command line
+            panel_start = dict(
+                mode=args.conc_period, depth_range=(0.0, -max(args.zlevels)) if surface_band else (0.0, None),
+                grid=args.grid, res_km=args.conc_res_km,
+                land=("grid" if args.land in ("auto", GRID_LAND.get(args.grid))
+                      else args.land if args.land in GRID_LAND else args.coastline))
+        else:  # none: the panel starts from daily means of the whole water column on a 10 km auto grid
+            panel_start = dict(mode="daily", depth_range=(0.0, None), grid="auto",
+                               res_km=args.conc_res_km or 10.0, land=args.coastline)
         conc_panel = ConcentrationSettingsWidget(
             _compute_concentration, _apply_concentration, get_current_t_index,
-            viewer_io.species_names(ds), args.conc_period,
-            (0.0, -max(args.zlevels)) if surface_band else (0.0, None),
-            viewer_io.available_grids(model_source), args.grid, args.conc_res_km, model_source,
+            viewer_io.species_names(ds), panel_start["mode"], panel_start["depth_range"],
+            viewer_io.available_grids(model_source), panel_start["grid"], panel_start["res_km"], model_source,
             on_log_scale=_set_conc_scale, export=lambda *a, **k: _last_upd[0].export(*a, **k),
-            export_dir=str(Path(str(args.input)).parent), coastline=args.coastline,
-            land=("grid" if args.land in ("auto", GRID_LAND.get(args.grid))
-                  else args.land if args.land in GRID_LAND else args.coastline),
+            export_dir=str(Path(str(args.input)).parent), coastline=args.coastline, land=panel_start["land"],
         )
         bind_dock("Concentration", add_dock(conc_panel, name="Concentration", area="left", visible=False))
         if update_concentration.startup is not None:
