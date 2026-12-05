@@ -23,3 +23,5 @@ retry_waits_s = [0, 10, 30, 60]    # seconds before each try; a sleeping server 
 
 [cache]
 dir = "~/.cache/alibi"  # downloaded grids; concentration caches of read-only outputs
+concentration = "auto"  # the viewer's concentration caches: "output" (next to the run's files), "local"
+                        # (in dir), or "auto": local when the run's folder is on a network filesystem

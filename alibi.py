@@ -1168,7 +1168,7 @@ def parse_args():
                    help="Delete every cached concentration precompute file "
                         "(.conc_cache_*.npz, both raster and mesh kinds, all "
                         "--conc-period/--zlevels/... hash variants) next to the input "
-                        "NetCDF before running, forcing a fresh recompute. Useful "
+                        "NetCDF and in its local cache folder before running, forcing a fresh recompute. Useful "
                         "after a code change to the concentration-binning logic "
                         "itself, which a stale cache would otherwise silently keep "
                         "serving (the cache is keyed on CLI params, not on this "
@@ -6045,7 +6045,8 @@ def main():
     _setup_crash_logging(log_path, sys.argv)
     log(f"args: {vars(args)}")
     log(f"settings: {config_file or 'built-in defaults (no config file)'}")
-    viewer_io.MESSAGE = log
+    viewer_io.MESSAGE = lambda msg: log(msg, show=True)  # downloads, copies: worth seeing
+    viewer_io.CONC_CACHE_PLACE = alibi_config.settings()["cache"]["concentration"]
 
     if args.clear_cache:
         removed = viewer_io.clear_concentration_cache(args.input)

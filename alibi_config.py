@@ -41,6 +41,9 @@ DEFAULTS = {
     "cache": {
         # downloaded grids; concentration caches of read-only outputs (the old folder if it is there)
         "dir": _OLD_CACHE if os.path.isdir(_OLD_CACHE) else "~/.cache/alibi",
+        # the viewer's concentration caches: "output" next to the run's files, "local" in dir above,
+        # "auto" local when the run's folder is on a network filesystem (NFS, GPFS...), else next to it
+        "concentration": "auto",
     },
 }
 

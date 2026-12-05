@@ -42,6 +42,7 @@ _CONFIG_NAMES = {
     "SKIP_DIR": ("data", "skip_dir"), "NORKYST_THREDDS_URL": ("thredds", "norkyst"),
     "TOPAZ5_URL": ("thredds", "topaz5"), "TOPAZ4_URL": ("thredds", "topaz4"),
     "THREDDS_RETRY_WAITS_S": ("thredds", "retry_waits_s"), "GRID_CACHE_DIR": ("cache", "dir"),
+    "CONC_CACHE_PLACE": ("cache", "concentration"),
 }
 
 
@@ -3874,6 +3875,39 @@ def export_concentration_csv(path, vertices, values, header):
 MESH_CACHE_FORMAT_VERSION = 4
 
 
+# None: next to the run's files, as conc_stack.py and export_conc_stack.py write them; the viewer sets
+# it from the config's cache.concentration ("auto", "local" or "output")
+CONC_CACHE_PLACE = None
+NETWORK_FILESYSTEMS = {"nfs", "nfs4", "cifs", "smb3", "smbfs", "gpfs", "lustre", "beegfs", "ceph",
+                       "glusterfs", "fuse.sshfs", "fuse.s3fs", "9p"}
+
+
+def _filesystem_type(path) -> str:
+    """the type of the filesystem path is on (/proc/mounts, the longest matching mount point); "" unknown"""
+    path = os.path.realpath(str(path))
+    best, kind = "", ""
+    try:
+        with open("/proc/mounts") as fh:
+            for line in fh:
+                fields = line.split()
+                if len(fields) < 3:
+                    continue
+                mount = fields[1].replace("\\040", " ")
+                if (path == mount or path.startswith(mount.rstrip("/") + "/")) and len(mount) > len(best):
+                    best, kind = mount, fields[2]
+    except OSError:
+        pass
+    return kind
+
+
+def _local_conc_cache(base_dir) -> bool:
+    if CONC_CACHE_PLACE == "local":
+        return True
+    if CONC_CACHE_PLACE == "auto":
+        return _filesystem_type(base_dir) in NETWORK_FILESYSTEMS
+    return False
+
+
 def concentration_cache_path(input_path, kind: str, params: dict) -> str:
     """Cache file path for a precomputed daily/weekly/monthly concentration
     stack (build_concentration_stack's raster path or
@@ -3887,13 +3921,26 @@ def concentration_cache_path(input_path, kind: str, params: dict) -> str:
     silently reusing a stale one.
     """
     base_dir = os.path.dirname(os.path.abspath(str(input_path)))
+    key = hashlib.sha1(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest()[:12]
+    name = f".conc_cache_{kind}_{key}.npz"
     if not os.access(base_dir, os.W_OK):
         # someone else's output: a per-user cache folder, keyed by the file too
         params = dict(params, input=os.path.abspath(str(input_path)))
-        base_dir = GRID_CACHE_DIR
-        os.makedirs(base_dir, exist_ok=True)
-    key = hashlib.sha1(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest()[:12]
-    return os.path.join(base_dir, f".conc_cache_{kind}_{key}.npz")
+        os.makedirs(GRID_CACHE_DIR, exist_ok=True)
+        key = hashlib.sha1(json.dumps(params, sort_keys=True, default=str).encode()).hexdigest()[:12]
+        return os.path.join(GRID_CACHE_DIR, f".conc_cache_{kind}_{key}.npz")
+    if _local_conc_cache(base_dir) and not os.path.exists(os.path.join(base_dir, name)):
+        # on a network disk (CONC_CACHE_PLACE): written locally, one folder per run folder; a cache
+        # already next to the run (e.g. from conc_stack.py) is used where it is
+        local_dir = _local_conc_cache_dir(base_dir)
+        os.makedirs(local_dir, exist_ok=True)
+        return os.path.join(local_dir, name)
+    return os.path.join(base_dir, name)
+
+
+def _local_conc_cache_dir(base_dir) -> str:
+    folder = hashlib.sha1(os.path.realpath(base_dir).encode()).hexdigest()[:12]
+    return os.path.join(GRID_CACHE_DIR, "concentration", f"{os.path.basename(base_dir)}_{folder}")
 
 
 def clear_concentration_cache(input_path) -> int:
@@ -3905,9 +3952,10 @@ def clear_concentration_cache(input_path) -> int:
     nothing to clear."""
     base_dir = os.path.dirname(os.path.abspath(str(input_path)))
     removed = 0
-    for path in glob.glob(os.path.join(base_dir, ".conc_cache_*.np[yz]")):
-        os.remove(path)
-        removed += 1
+    for folder in (base_dir, _local_conc_cache_dir(base_dir)):
+        for path in glob.glob(os.path.join(folder, ".conc_cache_*.np[yz]")):
+            os.remove(path)
+            removed += 1
     return removed
 
 

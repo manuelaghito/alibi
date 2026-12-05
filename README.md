@@ -130,7 +130,7 @@ python alibi.py run.nc --start 2023-06-01 --end 2023-06-30 --output-step 6 --eve
 | `--show-water-concentration`, `--show-sediment-concentration` | Add these layers to the layer list (computed anyway for the cell ranking) |
 | `--extra-grids`, `--sync-colorscale` | Also bin on other grids, as extra layers; optionally on one shared colour scale |
 | `--rank-window`, `--rank-top` | Shift+click ranking over the whole run (`all`) or the period shown (`period`); how many particles to list |
-| `--clear-cache` | Delete the cached concentration maps next to the input and recompute |
+| `--clear-cache` | Delete the cached concentration maps of the input (next to it and in the cache folder) and recompute |
 
 **Map**
 
@@ -241,7 +241,9 @@ adjustable per layer in napari's layer controls.
 ## Concentration map caching
 
 Period concentration maps are computed once and cached as hidden `.conc_cache_*.npz`
-files next to the input (in the cache folder when that folder is not writable), keyed
+files next to the input, or in the cache folder when that folder is not writable or is on a
+network filesystem (NFS, GPFS...: `[cache] concentration`, `auto` by default; a cache already
+next to the input is still used), keyed
 by every option that changes them, and recomputed when the input file is newer. The
 next start with the same options loads them in seconds. `--clear-cache` deletes them.
 
