@@ -968,6 +968,7 @@ class ConcentrationColorbarWidget(QWidget):
 # prints to stdout) if that's never called, e.g. if viewer_io/this module is
 # imported from a test script rather than run as the app.
 _LOG_FH = [None]
+_DEBUG = [False]  # --debug: every log line in the terminal too
 
 
 def _rss_gb() -> float:
@@ -982,9 +983,10 @@ def _rss_gb() -> float:
     return float("nan")
 
 
-def log(msg: str) -> None:
-    """Timestamped breadcrumb, to stdout AND (once _setup_crash_logging has
-    run) a per-run log file, flushed immediately after every call.
+def log(msg: str, show: bool = False) -> None:
+    """Timestamped breadcrumb to (once _setup_crash_logging has run) a per-run
+    log file, flushed immediately after every call; to stdout too with
+    --debug, or show=True.
 
     This exists because of a real, still-unexplained failure mode: the app
     sometimes dies with "Aborted (core dumped)" and no catchable Python
@@ -997,7 +999,8 @@ def log(msg: str) -> None:
     process kill.
     """
     line = f"[{datetime.datetime.now().isoformat(timespec='milliseconds')}] {msg}"
-    print(line, flush=True)
+    if show or _DEBUG[0] or _LOG_FH[0] is None:
+        print(line, flush=True)
     fh = _LOG_FH[0]
     if fh is not None:
         fh.write(line + "\n")
@@ -1021,7 +1024,7 @@ def _setup_crash_logging(log_path: Path, argv: list) -> None:
     fh = open(log_path, "a", buffering=1)
     _LOG_FH[0] = fh
     faulthandler.enable(file=fh, all_threads=True)
-    print(f"Debug/crash log: {log_path}", flush=True)
+    print(f"Log: {log_path}" + ("" if _DEBUG[0] else " (--debug: in the terminal too)"), flush=True)
     log("=== alibi starting ===")
     log(f"argv: {argv}")
     try:
@@ -1344,6 +1347,10 @@ def parse_args():
                         "is on a slow network disk. Default: read it in place.")
     p.add_argument("--no-local-copy", action="store_true", help=argparse.SUPPRESS)  # the default now
     p.add_argument("--tmp-dir", type=Path, default=None, help="Folder for --local-copy (default: the system's)")
+    p.add_argument("--debug", action="store_true",
+                   help="Print every log line in the terminal too, and errors with napari's full "
+                        "tracebacks. Without it the terminal gets progress notes and one line per error; "
+                        "everything is in the log file either way.")
     p.add_argument("--log-file", type=Path, default=None,
                    help="Where to write the debug/crash log (breadcrumbs of what the "
                         "app was doing, plus faulthandler native-crash dumps). "
@@ -5999,6 +6006,7 @@ def main():
     CONC_SCALE["log"] = args.conc_scale == "log"
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     log_path = args.log_file or Path("alibi_logs") / f"alibi_{stamp}.log"
+    _DEBUG[0] = args.debug
     _setup_crash_logging(log_path, sys.argv)
     log(f"args: {vars(args)}")
     log(f"settings: {config_file or 'built-in defaults (no config file)'}")
@@ -6016,7 +6024,7 @@ def main():
             "reprojected (napari Image layers only support affine "
             "scale+translate) -- it will render in plain lat/lon while "
             "other layers use --projection; use --grid norkyst for a "
-            "fully consistent projected view.")
+            "fully consistent projected view.", show=True)
 
     import ladim_io
     import parcels_io
@@ -6103,7 +6111,7 @@ def main():
                 viewer_io._run_with_timeout(lambda: xr.open_dataset(source, decode_times=False).close(), 20)
                 args.grid, args.grid_file = "model", source
             except Exception as e:
-                log(f"Model grid {source} could not be opened ({e!r}); using --grid auto")
+                log(f"Model grid {source} could not be opened ({e!r}); using --grid auto", show=True)
         log(f"No --grid given: {args.grid}")
     if args.grid == "model":
         import model_grid
@@ -6123,7 +6131,7 @@ def main():
     # in sync across two different index spaces.
     row_mask = viewer_io.bbox_particle_mask(ds, tuple(args.passing_bounds)) if args.passing_bounds is not None else None
 
-    log("Loading particle arrays...")
+    log("Loading particle arrays...", show=True)
     pid_lookup = viewer_io.LazyPidLookup(ds)
     available_vars = viewer_io.discover_timeseries_vars(ds)
     extra_vars = [v for v in available_vars if v not in ("lon", "lat")]
@@ -6244,7 +6252,7 @@ def main():
         import model_grid
         args.grid_file = model_grid.model_grid_source(ds)
         if args.grid_file is None:
-            log("--land model: no model file recorded (give --grid-file); using gshhg")
+            log("--land model: no model file recorded (give --grid-file); using gshhg", show=True)
             land = "gshhg"
 
     def build_land(kind, grid_file):
@@ -8008,6 +8016,19 @@ def main():
         except Exception:
             import traceback
             log(f"sprites failed:\n{traceback.format_exc()}")
+    if not args.debug:
+        # one line per error in the terminal (napari prints the traceback with every local variable's
+        # value, the whole viewer's included), the traceback in the log; after napari's own hook
+        def _excepthook(kind, value, tb):
+            import traceback
+            log("Error:\n" + "".join(traceback.format_exception(kind, value, tb)))
+            print(f"alibi error: {kind.__name__}: {value} (traceback in {log_path})", file=sys.stderr, flush=True)
+            try:
+                from napari.utils.notifications import show_error
+                show_error(f"{kind.__name__}: {value}")
+            except Exception:
+                pass
+        QTimer.singleShot(0, lambda: setattr(sys, "excepthook", _excepthook))
     napari.run()
 
 

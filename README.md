@@ -151,10 +151,11 @@ python alibi.py run.nc --start 2023-06-01 --end 2023-06-30 --output-step 6 --eve
 | `--start-bounds LATMIN LATMAX LONMIN LONMAX` | Only particles that start in this box |
 | `--point-size`, `--border-width` | Particle dots (also adjustable in the layer controls) |
 | `--max-particles-playing`, `--play-visible-only` | Thin the particles drawn while playing (default 50,000); or draw only those in view |
+| `--debug` | Every log line in the terminal too, and errors with napari's full tracebacks (by default: progress notes and one line per error; all in the log) |
 | `--log-file` | Debug/crash log (default `./alibi_logs/alibi_<timestamp>.log`) |
 
-The **Filter** panel does the same live: a variable filter, a depth band, and
-"start from" (yellow) and "passing through" (magenta) boxes or polygons drawn with
+The **Filter** panel does the same live: filters on variables, a line each and all
+to match (a depth band is z, e.g. `-20--10`), and Start and Target boxes or polygons drawn with
 the mouse. The View panel's Trajectories button draws the paths of the filtered particles.
 
 ## Mouse and keys
