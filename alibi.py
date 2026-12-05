@@ -2359,24 +2359,32 @@ class ViewControl(QWidget):
 
     def bind(self, name, set_on, is_on, changed=None, on_text=None):
         """button `name` calls set_on(on) when pressed; changed: a signal/event connect function after which
-        the button follows is_on() (the view switched some other way); on_text: its label while on"""
+        the button follows is_on() (the view switched some other way); on_text: its label while on, and then
+        it is never shown pressed, the label says it all"""
         btn = self.buttons[name]
+        if on_text is not None:
+            btn.setCheckable(False)
+            btn.setFocusPolicy(Qt.NoFocus)  # nor highlighted as the focused button after a click
+            btn.setEnabled(True)
 
-        def _label():
-            if on_text is not None:
-                btn.setText(on_text if btn.isChecked() else name)
+            def _label(*_):
+                btn.setText(on_text if is_on() else name)
+            _label()
+            btn.clicked.connect(lambda: set_on(not is_on()))
+            self._follows.append(_label)
+            if changed is not None:
+                changed(_label)
+            return
+
         btn.setEnabled(True)
         btn.setChecked(bool(is_on()))
-        _label()
         btn.toggled.connect(set_on)
-        btn.toggled.connect(lambda _on: _label())
 
         def _follow(*_):
             if btn.isChecked() != bool(is_on()):
                 btn.blockSignals(True)
                 btn.setChecked(bool(is_on()))
                 btn.blockSignals(False)
-                _label()
         self._follows.append(_follow)
         if changed is not None:
             changed(_follow)
@@ -5232,7 +5240,8 @@ LAND_3D_COLORS = [[0.93, 0.85, 0.55, 1.0], [0.72, 0.55, 0.30, 1.0], [0.45, 0.30,
 
 
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
-              get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None):
+              get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None,
+              on_switched=None):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
     exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
@@ -5473,6 +5482,8 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         except Exception:
             import traceback
             log(f"3D: switching failed:\n{traceback.format_exc()}")
+        if on_switched is not None:
+            on_switched()
     # napari keeps the centre and zoom between 2D and 3D only with its synced camera (napari's
     # "Sync 2D/3D camera", a user setting): otherwise the first 3D view shows the whole scene
     cam = _camera(viewer)
@@ -7646,20 +7657,30 @@ def main():
         update_frame.after.append(_setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
                                             get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
                                             redraw=lambda: update_frame(get_current_t_index()), land=land,
-                                            view=view))
+                                            view=view, on_switched=_switched_3d))
     update_transect = _setup_transect(viewer, frames, projection, points_layer, get_current_rows,
                                       get_current_t_index, add_dock, time_labels, viewer_io.species_names(ds),
                                       args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter()))
     update_frame.after.append(update_transect)
     for _name, _dock in (("Transect", update_transect.dock), ("Inspector", inspector_dock)):
         bind_dock(_name, _dock)
+    # the 3D button's label: 2D once the 3D view is there (built and switched), not at the click
+    switched_3d = []
+
+    def _switched_3d():
+        for f in switched_3d:
+            f()
     view_control.bind("3D", lambda on: setattr(viewer.dims, "ndisplay", 3 if on else 2),
-                      lambda: viewer.dims.ndisplay == 3, viewer.dims.events.ndisplay.connect, on_text="2D")
+                      lambda: viewer.dims.ndisplay == 3, switched_3d.append, on_text="2D")
     if args.three_d is not None:
         _build_3d()
     else:
         # without --3d: built at the first switch to 3D with napari's 2D/3D button
         built = [False]
+
+        def _no_3d_view():  # nothing switches: the label follows napari's own switch
+            _switched_3d()
+            viewer.dims.events.ndisplay.connect(lambda event: _switched_3d())
 
         def _lazy_3d(event=None):
             if built[0] or viewer.dims.ndisplay != 3:
@@ -7669,6 +7690,7 @@ def main():
             view = (tuple(cam.center[-2:]), cam.zoom)  # still the 2D view: connected first
             if not frames.ensure_loaded("z"):
                 log("3D: no z in the output, the 3D view stays flat")
+                _no_3d_view()
                 return
             log("3D: building the 3D view")
             viewer.status = "Building the 3D view..."
@@ -7681,6 +7703,7 @@ def main():
                     import traceback
                     log(f"3D: building failed:\n{traceback.format_exc()}")
                     viewer.status = "Building the 3D view failed, see the log"
+                    _no_3d_view()
             QTimer.singleShot(50, _build)  # after napari's own switch, with the message drawn
         viewer.dims.events.ndisplay.connect(_lazy_3d, position="first")
     time_control = TimeControl(frames.n_time, time_labels, on_frame_changed, on_stop=_on_play_stop)
