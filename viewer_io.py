@@ -849,10 +849,40 @@ NORKYST_PROJ4 = "+proj=stere +ellps=WGS84 +lat_0=90.0 +lat_ts=60.0 +x_0=3369600 
 TOPAZ5_PROJ4 = "+proj=stere +lon_0=-45 +lat_0=90 +k=1 +R=6378273 +no_defs"
 
 
+NORKYST_GRID_VARS = ("lat_rho", "lon_rho", "mask_rho", "h", "angle", "lat_u", "lon_u", "mask_u",
+                     "lat_v", "lon_v", "mask_v")  # what the viewer reads from the grid
+
+
+def _local_grid_copy(source: str, name: str, variables=None) -> str:
+    """A copy of grid file `source` (only `variables` when given) in GRID_CACHE_DIR, made once and again when
+    the source changes: on a slow shared disk reading a grid took tens of seconds at every start. The source
+    itself when the copy can't be written."""
+    st = os.stat(source)
+    key = hashlib.sha1(f"{os.path.realpath(source)}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
+    path = os.path.join(GRID_CACHE_DIR, f"{name}_{key}.nc")
+    with _GRID_DOWNLOAD_LOCK:
+        if os.path.exists(path):
+            return path
+        try:
+            os.makedirs(GRID_CACHE_DIR, exist_ok=True)
+            MESSAGE(f"Copying the grid {source} to {path} (once)")
+            with xr.open_dataset(source) as grid:
+                sub = (grid if variables is None else grid[[v for v in variables if v in grid.variables]]).load()
+            sub.encoding = {}  # e.g. not an unlimited dimension of a variable left out
+            tmp = path + f".tmp{os.getpid()}"
+            sub.to_netcdf(tmp, encoding={v: {"zlib": True, "complevel": 1} for v in sub.data_vars})
+            os.replace(tmp, path)
+            return path
+        except OSError as err:
+            MESSAGE(f"{name}: no local copy ({err}), reading {source}")
+            return source
+
+
 def _norkyst_grid_path() -> str:
-    """NORKYST_GRID, or when it isn't there a copy of the grid from met.no's THREDDS"""
+    """NORKYST_GRID (through a local copy of the variables the viewer uses), or when it isn't there a copy
+    of the grid from met.no's THREDDS"""
     if NORKYST_GRID and os.path.exists(NORKYST_GRID):
-        return NORKYST_GRID
+        return _local_grid_copy(NORKYST_GRID, "norkyst_grid", NORKYST_GRID_VARS)
     return _cached_download("norkyst_v3_grid_thredds_v2.nc", NORKYST_THREDDS_URL, _norkyst_grid_from_thredds)
 
 
@@ -922,6 +952,16 @@ def load_steam_emission_raster(bounds, t_start, t_end, path=None):
 _NATIVE_GRID: list = [None]  # Norkyst's lon_rho, lat_rho, mask_rho, h
 
 
+def _native_grid() -> tuple:
+    """Norkyst's lon_rho, lat_rho, mask_rho, h, read once: the 3D view's detail button crops them again
+    and again"""
+    if _NATIVE_GRID[0] is None:
+        with xr.open_dataset(_norkyst_grid_path()) as grid_ds:
+            _NATIVE_GRID[0] = (grid_ds["lon_rho"].values, grid_ds["lat_rho"].values,
+                               grid_ds["mask_rho"].values, grid_ds["h"].values)
+    return _NATIVE_GRID[0]
+
+
 def _crop_native_grid(bounds: tuple = None, margin_deg: float = 0.0, edge_crop_cells: int = 0) -> tuple:
     """Load Norkyst's native rho-grid (lon/lat/mask/bathymetry) and crop to
     an index-space sub-rectangle covering `bounds` (+ margin_deg), shared by
@@ -953,11 +993,7 @@ def _crop_native_grid(bounds: tuple = None, margin_deg: float = 0.0, edge_crop_c
     real sea (e.g. --show-total-mass-land should show nothing there, not
     count them as "leaked" mass; see alibi.py).
     """
-    if _NATIVE_GRID[0] is None:  # read once: the 3D view's detail button crops it again and again
-        with xr.open_dataset(_norkyst_grid_path()) as grid_ds:
-            _NATIVE_GRID[0] = (grid_ds["lon_rho"].values, grid_ds["lat_rho"].values,
-                               grid_ds["mask_rho"].values, grid_ds["h"].values)
-    lon_native, lat_native, mask_native, h_native = _NATIVE_GRID[0]
+    lon_native, lat_native, mask_native, h_native = _native_grid()
     mask_native = mask_native.copy()  # 1=water, 0=land
 
     edge_cropped_native = np.zeros(mask_native.shape, dtype=bool)
@@ -1496,7 +1532,7 @@ TOPAZ5_URL = _cfg("TOPAZ5_URL")
 # over TOPAZ5_URL since the live THREDDS dataset has been seen 404ing.
 TOPAZ5_LOCAL_GRID = _cfg("TOPAZ5_LOCAL_GRID")
 
-_TOPAZ_GRID_CACHE: list = [None]
+_TOPAZ_GRID_CACHE: list = [None]  # [(lat2d, lon2d, depth2d)] or [None] -- fetched once per process
 
 
 def _topaz5_grid_from_thredds(url):
@@ -1505,10 +1541,10 @@ def _topaz5_grid_from_thredds(url):
 
 
 def topaz5_grid_path(timeout_s: float = 300) -> str:
-    """TOPAZ5_LOCAL_GRID, or when it isn't there a copy of the grid from TOPAZ5_URL"""
+    """TOPAZ5_LOCAL_GRID (through a local copy), or when it isn't there a copy of the grid from TOPAZ5_URL"""
     if os.path.isfile(TOPAZ5_LOCAL_GRID):
-        return TOPAZ5_LOCAL_GRID
-    return _cached_download("topaz5_grid_thredds.nc", TOPAZ5_URL, _topaz5_grid_from_thredds, timeout_s)  # [(lat2d, lon2d, depth2d)] or [None] -- fetched once per process
+        return _local_grid_copy(TOPAZ5_LOCAL_GRID, "topaz5_grid")
+    return _cached_download("topaz5_grid_thredds.nc", TOPAZ5_URL, _topaz5_grid_from_thredds, timeout_s)
 
 
 def _run_with_timeout(fn, timeout_s):
@@ -1622,9 +1658,7 @@ def build_topaz_land_mesh(bounds: tuple = None, *, margin_deg: float = 0.0, outs
     # Any corner outside Norkyst keeps the cell; lat/lon perimeter of the
     # full grid (not a --passing-bounds crop), its ~800m segments are short enough
     # for straight edges in degrees.
-    with xr.open_dataset(_norkyst_grid_path()) as grid_ds:
-        lon_n = grid_ds["lon_rho"].values
-        lat_n = grid_ds["lat_rho"].values
+    lon_n, lat_n = _native_grid()[:2]
     perimeter = np.column_stack([
         np.concatenate([lon_n[0, :], lon_n[1:, -1], lon_n[-1, -2::-1], lon_n[-2:0:-1, 0]]),
         np.concatenate([lat_n[0, :], lat_n[1:, -1], lat_n[-1, -2::-1], lat_n[-2:0:-1, 0]]),
