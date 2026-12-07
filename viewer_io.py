@@ -1377,7 +1377,67 @@ def _gshhg_vector_land_mesh(lat_min, lat_max, lon_min, lon_max):
 COARSE_LAND_TOLERANCE_DEG = 0.03  # the coarse land's coastline simplified to ~3 km
 
 
-def build_coarse_land_mesh(bounds: tuple, *, margin_deg: float = 0.0, around_deg: float = 40.0):
+COARSE_LAND_CIRCLE_FROM_DEG = 45.0  # coarse land this far around or more: a circle, not a lon/lat box
+
+
+def build_coarse_land_mesh(bounds: tuple, *, margin_deg: float = 0.0, around_deg: float = 10.0):
+    """GSHHG land simplified to ~3 km in a lon/lat box around_deg beyond bounds east and west, half that
+    north and south (wider than tall, as screens), with a hole
+    where the detailed land is (bounds + margin_deg): as build_land_mesh, cached in GRID_CACHE_DIR; None
+    without shapely >= 2.1. From COARSE_LAND_CIRCLE_FROM_DEG on, a circle of around_deg around bounds'
+    centre instead (a box that large is stretched far towards the poles)."""
+    if around_deg >= COARSE_LAND_CIRCLE_FROM_DEG:
+        return _coarse_land_circle(bounds, margin_deg=margin_deg, around_deg=around_deg)
+    try:
+        import shapely
+    except ImportError:
+        return None
+    if not hasattr(shapely, "constrained_delaunay_triangles"):
+        return None
+    lat_min, lat_max, lon_min, lon_max = bounds
+    hole = (lat_min - margin_deg, lat_max + margin_deg, lon_min - margin_deg, lon_max + margin_deg)
+    around_deg = max(float(around_deg), 0.0)
+    params = ["box, half as tall", *[round(v, 3) for v in (*bounds, *hole, around_deg, COARSE_LAND_TOLERANCE_DEG)]]
+    key = hashlib.sha1(json.dumps(params).encode()).hexdigest()[:12]
+    path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), "coarse_land", f"gshhg_{key}.npz")
+    if os.path.exists(path):
+        with np.load(path) as cached:
+            return cached["vertices"], cached["faces"], cached["values"]
+    lat0, lat1 = max(lat_min - around_deg / 2, -90.0), min(lat_max + around_deg / 2, 90.0)
+    lon0, lon1 = lon_min - around_deg, lon_max + around_deg
+    if lon1 - lon0 >= 360.0:
+        lon0, lon1 = -180.0, 180.0
+    # across the date line: the parts on the other side, shifted by 360
+    boxes = [shapely.box(max(lon0, -180.0), lat0, min(lon1, 180.0), lat1)]
+    if lon0 < -180.0:
+        boxes.append(shapely.box(lon0 + 360.0, lat0, 180.0, lat1))
+    if lon1 > 180.0:
+        boxes.append(shapely.box(-180.0, lat0, lon1 - 360.0, lat1))
+    area = shapely.union_all(boxes)
+    parts, tree = _coastline_polygons("gshhg")
+    land = shapely.intersection(parts[tree.query(area)], area)
+    land = shapely.simplify(land[~shapely.is_empty(land)], COARSE_LAND_TOLERANCE_DEG, preserve_topology=True)
+    land = shapely.difference(land, shapely.box(hole[2], hole[0], hole[3], hole[1]))
+    land = shapely.get_parts(shapely.make_valid(land[~shapely.is_empty(land)]))
+    land = land[(shapely.get_type_id(land) == 3) & (shapely.area(land) > COARSE_LAND_TOLERANCE_DEG ** 2)]
+    vertices, faces = np.empty((0, 2)), np.empty((0, 3), dtype=np.int32)
+    if len(land):
+        # edges at most 0.5 degrees: the box's parallels curve as they should in the map's projection
+        triangles = shapely.get_parts(shapely.constrained_delaunay_triangles(
+            shapely.multipolygons(shapely.segmentize(land, 0.5))))
+        lon, lat = shapely.get_coordinates(triangles).reshape(-1, 4, 2)[:, :3].reshape(-1, 2).T
+        vertices = np.column_stack([lat, lon])
+        faces = np.arange(len(vertices), dtype=np.int32).reshape(-1, 3)
+    values = np.ones(len(vertices), dtype=np.float32)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        np.savez(path, vertices=vertices, faces=faces, values=values)
+    except OSError as err:
+        MESSAGE(f"coarse land not cached ({err})")
+    return vertices, faces, values
+
+
+def _coarse_land_circle(bounds: tuple, *, margin_deg: float = 0.0, around_deg: float = 90.0):
     """GSHHG land simplified to ~3 km within around_deg (great-circle distance) of bounds' centre, cut in a
     circle in an equal-area projection centred there, with a hole where the detailed land is (bounds +
     margin_deg): as build_land_mesh, cached in GRID_CACHE_DIR; None without shapely >= 2.1"""
@@ -1712,10 +1772,12 @@ def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float
             np.concatenate([p[3] + o for p, o in zip(parts, offsets)]).astype(np.int32), outer_sea)
 
 
-def build_etopo_seafloor(bounds: tuple, *, margin_deg: float = 0.0, max_vertices: int = 1_000_000):
+def build_etopo_seafloor(bounds: tuple, *, margin_deg: float = 0.0, max_vertices: int = 1_000_000,
+                         everywhere: bool = False):
     """ETOPO1's seafloor for the 3D view where no model grid has one, every 1 arc-minute or more (at most
     about max_vertices): (lon, lat, depth, faces) as build_seafloor_surface, depth in m (positive down) at
-    sea and 0 on land, faces where a corner is at sea"""
+    sea and 0 on land, faces where a corner is at sea (everywhere: also on land, e.g. under lakes other
+    land has holes for)"""
     lat0, lat1 = np.floor(bounds[0] - margin_deg), np.ceil(bounds[1] + margin_deg)
     lon0, lon1 = np.floor(bounds[2] - margin_deg), np.ceil(bounds[3] + margin_deg)
     stride = max(1, int(np.ceil(np.sqrt((lat1 - lat0) * (lon1 - lon0) * 3600 / max_vertices))))
@@ -1724,7 +1786,7 @@ def build_etopo_seafloor(bounds: tuple, *, margin_deg: float = 0.0, max_vertices
     lat, lon = np.meshgrid(e_lat, e_lon, indexing="ij")
     sea = depth > 0
     idx = np.arange(depth.size).reshape(depth.shape)
-    quad = sea[:-1, :-1] | sea[:-1, 1:] | sea[1:, :-1] | sea[1:, 1:]
+    quad = sea[:-1, :-1] | sea[:-1, 1:] | sea[1:, :-1] | sea[1:, 1:] | everywhere
     a, b = idx[:-1, :-1][quad], idx[:-1, 1:][quad]
     c, d = idx[1:, :-1][quad], idx[1:, 1:][quad]
     faces = np.concatenate([np.column_stack([a, b, d]), np.column_stack([a, d, c])]).astype(np.int32)

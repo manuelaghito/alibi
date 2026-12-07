@@ -138,9 +138,10 @@ python alibi.py run.nc --start 2023-06-01 --end 2023-06-30 --output-step 6 --eve
 | Flag | Meaning |
 |------|---------|
 | `--land` | Land backdrop: `auto` (default), `gshhg`, `osm`, `model`, `norkyst`, `topaz5`; several = the first shown, the others as hidden layers |
+| `--coarse-land DEG` | Coarse GSHHG land beyond the detailed land: a lon/lat box DEG degrees beyond the particles east and west, DEG/2 north and south, from 45 a circle around them; 0: none (default: the config's `coarse_around_deg`, 10) |
 | `--coastline` | `gshhg` (default) or `osm` coastline data, for the land backdrop and the auto grid |
 | `--projection` | `auto` (default: equal-area centred on the particles), `latlon`, or any pyproj CRS, e.g. `EPSG:3575` |
-| `--3d [EXAG]` | 3D view (napari's 2D/3D button): particles at their depth, with land relief and the seafloor (ETOPO1, downloaded once; within Norkyst v3 and TOPAZ5 their own seafloor); depth exaggerated EXAG times (default auto: the depth range at 5 % of the width, at most 50; adjustable in the 3D panel); without it, built at the first press of the View panel's 3D button (or napari's 2D/3D button) |
+| `--3d [EXAG]` | 3D view (napari's 2D/3D button): particles and their trajectories at their depth, with land relief and the seafloor (ETOPO1, downloaded once; within Norkyst v3 and TOPAZ5 their own seafloor); depth exaggerated EXAG times (default auto: the depth range at 5 % of the width, at most 50; adjustable in the 3D panel); without it, built at the first press of the View panel's 3D button (or napari's 2D/3D button) |
 | `--show-osm`, `--show-reader-coverage` | OSM coastline contour; outline of each reader's coverage |
 | `--show-bathymetry` | Seafloor depth (`--grid norkyst`) |
 
@@ -198,8 +199,9 @@ hidden layers to switch on in the layer list (hidden at start: Window menu > lay
   to compare with the filled land.
 
 These cover the particles' area plus 1 degree. Beyond it, **land (GSHHG, coarse)** shows GSHHG
-simplified to ~3 km, cut in a circle 20 degrees around the particles (`[land] coarse_around_deg` in the
-config: 90 is a hemisphere, at most 170, where the far side is much stretched; 0 for none), so the map
+simplified to ~3 km, in a latitude/longitude box 10 degrees beyond the particles' area east and west, 5 north and south
+(`--coarse-land`, or `[land] coarse_around_deg` in the config; from 45 on, a circle that many degrees around the particles
+instead, 90 a hemisphere, at most 170; 0 for none), so the map
 does not end when zoomed out; it is drawn only, the land tests use the detailed land. Built in a few
 seconds the first time for a region (~20 s for a hemisphere), then read from the cache folder.
 

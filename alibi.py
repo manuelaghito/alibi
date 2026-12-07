@@ -653,7 +653,7 @@ _CANVAS_STATUS_HIDDEN = set()  # id(viewer) while Zen hides the box
 
 
 def set_canvas_status(viewer, key, text):
-    """One line (by key: "particles" above "hover") of the text box in the canvas'
+    """One line (by key: "particles", "trajectories", "hover", top down) of the text box in the canvas'
     bottom-left corner; empty text removes the line"""
     lines = _CANVAS_STATUS.setdefault(id(viewer), {})
     if lines.get(key, "") == text:
@@ -664,7 +664,7 @@ def set_canvas_status(viewer, key, text):
     overlay.font_size = 11
     overlay.color = "white"
     overlay.box = True
-    shown = [lines[k] for k in ("particles", "hover") if lines.get(k)]
+    shown = [lines[k] for k in ("particles", "trajectories", "hover") if lines.get(k)]
     overlay.text = "\n".join(shown)
     overlay.visible = bool(shown) and id(viewer) not in _CANVAS_STATUS_HIDDEN
 
@@ -1171,6 +1171,10 @@ def parse_args():
                         "gshhg when the run used OpenDrift's auto landmask (global_landmask in its "
                         "readers), else the same as the concentration grid when that is model, norkyst "
                         "or topaz5 (also when it is changed in the Concentration panel), else gshhg.")
+    p.add_argument("--coarse-land", type=float, default=None, metavar="DEG",
+                   help="Coarse GSHHG land beyond the detailed land, for the view zoomed out: in a lon/lat box DEG "
+                        "degrees beyond the particles east and west, half that north and south, from 45 a circle DEG degrees around them (90: a "
+                        "hemisphere, at most 170); 0: none. Default: [land] coarse_around_deg in the config (10).")
     p.add_argument("--rank-window", choices=("all", "period"), default="all",
                    help="Shift+click on a concentration cell ranks the particles that pass "
                         "through it: all (default) over the whole run, period only during "
@@ -2202,6 +2206,21 @@ def _colormap_icon(name, width=48, height=10):
     return QIcon(QPixmap.fromImage(QImage(rgb.data, width, height, 3 * width, QImage.Format_RGB888).copy()))
 
 
+def _colormap_combo(first=None):
+    """A dropdown of COLORMAP_GROUPS with a swatch each; first: an extra item on top (e.g. the default)"""
+    combo = QComboBox()
+    combo.setIconSize(QSize(48, 10))
+    if first:
+        combo.addItem(first)
+    for k, group in enumerate(COLORMAP_GROUPS):
+        if k or first:
+            combo.insertSeparator(combo.count())
+        for name in group:
+            combo.addItem(_colormap_icon(name), name)
+    combo.setToolTip("Colormap")
+    return combo
+
+
 class ColorByControl(QWidget):
     """Dropdown to color particles by a chosen variable's value (colormap
     chosen from COLORMAP_CHOICES) instead of the fixed orange/dim/highlight
@@ -2222,14 +2241,7 @@ class ColorByControl(QWidget):
         self.combo.currentIndexChanged.connect(self._emit)
         layout.addWidget(self.combo, 2)
 
-        self.cmap_combo = QComboBox()
-        self.cmap_combo.setIconSize(QSize(48, 10))
-        for k, group in enumerate(COLORMAP_GROUPS):
-            if k:
-                self.cmap_combo.insertSeparator(self.cmap_combo.count())
-            for name in group:
-                self.cmap_combo.addItem(_colormap_icon(name), name)
-        self.cmap_combo.setToolTip("Colormap")
+        self.cmap_combo = _colormap_combo()
         self.cmap_combo.currentIndexChanged.connect(self._emit)
         layout.addWidget(self.cmap_combo, 1)
 
@@ -2607,7 +2619,7 @@ class ConcentrationSettingsWidget(QWidget):
 
     def __init__(self, compute, apply, get_t_index, species, mode, depth_range,
                  grids, grid, res_km, model_source, on_log_scale=None, export=None, export_dir="",
-                 coastline="gshhg", land="grid"):
+                 coastline="gshhg", land="grid", on_colormap=None):
         super().__init__()
         self._compute, self._apply, self._get_t_index = compute, apply, get_t_index
         self._model_source, self._coastline = model_source, coastline
@@ -2732,8 +2744,19 @@ class ConcentrationSettingsWidget(QWidget):
             self.log_scale.addItems(["log", "linear"])
             self.log_scale.setCurrentIndex(0 if CONC_SCALE["log"] else 1)
             self.log_scale.currentIndexChanged.connect(lambda i: on_log_scale(i == 0))
-            add_row("colours", self.log_scale, f"log: over {LOG_DECADES} factors of 10 below the max, empty "
-                                               "cells transparent. Applies at once, no Compute needed")
+            colours = QHBoxLayout()
+            colours.setContentsMargins(0, 0, 0, 0)
+            colours.addWidget(self.log_scale, 1)
+            if on_colormap is not None:
+                self.colormap = _colormap_combo(first="default")
+                self.colormap.setToolTip("Colormap of the concentration layers; default: water and sediment "
+                                         "each their own. Applies at once")
+                self.colormap.currentIndexChanged.connect(
+                    lambda i: on_colormap(None if i == 0 else self.colormap.currentText()))
+                colours.addWidget(self.colormap, 1)
+            add_row("colours", colours, f"log: over {LOG_DECADES} factors of 10 below the max, empty "
+                                        "cells transparent. Applies at once, no Compute needed")
+            self.log_scale.setToolTip(rows["colours"][0].toolTip())
 
         row = QHBoxLayout()
         self.apply_button = QPushButton("Compute")
@@ -3353,8 +3376,26 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
     # actually share.
     _frame_busy = [False]
     _frame_pending = [None]
-    _play_rank = [None]
+    _play_rank = [None]  # a fixed random rank per particle: playback draws the lowest, trajectories take them
+    _only_rows = [None]  # boolean per particle: only these drawn (the trajectories shown), or None
     _play_view_bounds = [None]
+
+    def play_rank():
+        if _play_rank[0] is None:
+            _play_rank[0] = np.random.default_rng(0).permutation(frames.lon.shape[0])
+        return _play_rank[0]
+
+    def draw_only(rows):
+        """only the particles of rows (the trajectories shown) drawn, while playing at most the maximum of them
+        by rank, the one the trajectories were taken by; None: all"""
+        if rows is None or len(rows) == 0:
+            if _only_rows[0] is not None:
+                _only_rows[0] = None
+                refresh()
+            return
+        _only_rows[0] = np.zeros(frames.lon.shape[0], dtype=bool)
+        _only_rows[0][np.asarray(rows, dtype=int)] = True
+        refresh()
 
     def update_play_view():
         """Set the view --play-visible-only filters to. Called once the camera
@@ -3388,6 +3429,9 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
                 keep &= viewer_io.value_filter_mask(frame[var], items)
             keep |= np.isin(frame["rows"], state["selected_rows"])
             frame = {k: v[keep] for k, v in frame.items()}
+        if _only_rows[0] is not None:
+            keep = _only_rows[0][frame["rows"]] | np.isin(frame["rows"], state["selected_rows"])
+            frame = {k: v[keep] for k, v in frame.items()}
         if (state["focus_mode"] == "group" or state["hide_others"]) and len(state["selected_rows"]) > 0:
             # (or single mode with the others hidden) Shift+click cell ranking: render ONLY the ranked particles,
             # not the whole active cloud -- every value in `frame` is a
@@ -3411,12 +3455,10 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
             # main() re-renders the full set once when Play stops).
             cap = max_particles_playing() if callable(max_particles_playing) else max_particles_playing
             if play_visible_only or cap is not None:
-                if _play_rank[0] is None:
-                    _play_rank[0] = np.random.default_rng(0).permutation(frames.lon.shape[0])
                 if play_visible_only and _play_view_bounds[0] is None:
                     update_play_view()
                 keep = _thin_for_play(
-                    frame["rows"], frame["row_disp"], frame["col_disp"], _play_rank[0],
+                    frame["rows"], frame["row_disp"], frame["col_disp"], play_rank(),
                     view_bounds=_play_view_bounds[0], max_particles=cap,
                     always_keep=state["selected_rows"],
                 )
@@ -4064,8 +4106,11 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
     set_color_by.set_filter = set_filter_by
     set_color_by.get_filter = lambda: state["filter"]
     set_color_by.value_range = lambda var: (frames.ensure_loaded(var), _color_by_range(var))[1]
+    set_selected.path_rows = lambda: state["path_rows"]  # the particle of each selected path, in order
 
     update_frame.after = []  # each called with t_index after each redraw (3D view, transect)
+    update_frame.play_rank = play_rank
+    update_frame.draw_only = draw_only
     return (update_frame, set_selected, lambda: state["rows"], lambda: state["selected_rows"],
             refresh, set_color_by, lambda: state["t_index"],
             set_neighbor_arrows_enabled, _poll_neighbor_queue, on_zoom_settled, update_play_view)
@@ -5329,12 +5374,38 @@ def _seafloor_mesh(depth, row, col, faces, m_per_unit):
 
 TRANSECT_MIN_S = 0.25  # the transect plot redrawn at most 4 times a second while playing
 
-LAND_3D_COLORS = [[0.93, 0.85, 0.55, 1.0], [0.72, 0.55, 0.30, 1.0], [0.45, 0.30, 0.15, 1.0]]  # sand to brown
+DEPTH_TINT_RGB = np.array([0.03, 0.15, 0.40])  # deep blue: particles and trajectories fade towards it with depth
+
+
+def depth_tint_depth(z) -> float:
+    """the depth (m, positive) most particles stay above (95th percentile, from about 50 output times):
+    fully tinted from there"""
+    z = np.asarray(z)
+    sample = z[:, ::max(1, z.shape[1] // 50)]
+    return max(float(np.nanpercentile(-sample, 95)), 1.0) if np.isfinite(sample).any() else 1.0
+
+
+def depth_tinted(rgba, z, tint_depth) -> np.ndarray:
+    """rgba (one colour or one per item) towards DEPTH_TINT_RGB with depth: z m (negative down), 3/4 of the
+    way at tint_depth and below"""
+    out = np.array(np.broadcast_to(np.asarray(rgba, dtype=float), (len(z), 4)))
+    f = 0.75 * np.clip(np.nan_to_num(-np.asarray(z, dtype=float)) / tint_depth, 0.0, 1.0)[:, None]
+    out[:, :3] = out[:, :3] * (1 - f) + DEPTH_TINT_RGB * f
+    return out
+
+
+def coarse_land_deg(args) -> float:
+    """--coarse-land, else the config's [land] coarse_around_deg"""
+    return float(args.coarse_land if getattr(args, "coarse_land", None) is not None
+                 else alibi_config.settings()["land"]["coarse_around_deg"])
+
+
+LAND_3D_COLORS = [[0.74, 0.62, 0.38, 1.0], [0.56, 0.40, 0.22, 1.0], [0.34, 0.22, 0.11, 1.0]]  # tan to dark brown
 
 
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
               get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None,
-              on_switched=None, particles_wanted=lambda: True):
+              on_switched=None, particles_wanted=lambda: True, depth_tint=None):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
     exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
@@ -5345,10 +5416,14 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     points3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
                                     face_color="yellow", border_width=0)
     layers.append(points3d)
-    # the map's trajectories (a Vectors layer, which napari fails to draw in 3D) at the surface: set_paths
+    # the map's trajectories (a Vectors layer, which napari fails to draw in 3D) and selected paths, at the
+    # particles' depth: set_paths, set_tracks
     paths3d = napari.layers.Vectors(np.empty((0, 2, 3)), name="trajectories 3D", edge_color=[1.0, 1.0, 0.0, 0.5],
                                     vector_style="line", edge_width=1.0)
-    layers.append(paths3d)
+    tracks3d = napari.layers.Vectors(np.empty((0, 2, 3)), name="selected path 3D", edge_color="yellow",
+                                     vector_style="line", edge_width=1.0)
+    layers.extend([paths3d, tracks3d])
+    lines_3d = {}  # layer: (segments (n, 2, 2) row/col start and offset, z start (n), z offset (n)), z in m
     extent_m, deep_m, sea_grid = None, None, None
     seafloor, coarse, coarse_index, detail_layer = None, None, None, [None]
     try:
@@ -5408,6 +5483,36 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         log(f"3D: land relief of {len(faces)} faces")
     except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
         log(f"3D: no land relief ({err})")
+    # beyond that, under the coarse land around: ETOPO1's seafloor, coarser
+    around = min(coarse_land_deg(args), 60.0)
+    around_lat = around / 2 if around < viewer_io.COARSE_LAND_CIRCLE_FROM_DEG else around  # as the coarse land
+    if seafloor is not None and around > 0:
+        try:
+            lat_min, lat_max, lon_min, lon_max = land_bounds
+            m = LAND_BOUNDS_MARGIN_DEG
+            outer = (max(lat_min - around_lat, -89.0), min(lat_max + around_lat, 89.0),
+                     max(lon_min - around, -180.0), min(lon_max + around, 180.0))
+            # everywhere: also under the land, which has holes where GSHHG has lakes
+            lon, lat, depth, faces = viewer_io.build_etopo_seafloor(outer, max_vertices=200_000, everywhere=True)
+            # within the coarse land's box (ETOPO's is rounded out to whole degrees); not where the seafloor
+            # above is (its box), but up to it: triangles with a corner outside that
+            within = (lat >= outer[0]) & (lat <= outer[1]) & (lon >= outer[2]) & (lon <= outer[3])
+            if around_lat == around:  # a circle around the centre (great-circle distance)
+                lat_c, lon_c = np.radians(0.5 * (lat_min + lat_max)), np.radians(0.5 * (lon_min + lon_max))
+                cos_d = (np.sin(lat_c) * np.sin(np.radians(lat))
+                         + np.cos(lat_c) * np.cos(np.radians(lat)) * np.cos(np.radians(lon) - lon_c))
+                within &= cos_d >= np.cos(np.radians(around))
+            inside = ((lat >= lat_min - m) & (lat <= lat_max + m) & (lon >= lon_min - m) & (lon <= lon_max + m))
+            faces = faces[within[faces].all(axis=1) & ~inside[faces].all(axis=1)]
+            if len(faces):
+                row, col = to_display_xy(lon, lat, projection)
+                faces = faces[np.isfinite(row[faces]).all(axis=1) & np.isfinite(col[faces]).all(axis=1)]
+                layers.append(napari.layers.Surface(
+                    _seafloor_mesh(depth, row, col, faces, m_per_unit), name="seafloor (ETOPO1, around)",
+                    colormap=seafloor.colormap, contrast_limits=tuple(seafloor.contrast_limits), shading="smooth"))
+                log(f"3D: ETOPO1 seafloor of {len(faces)} faces around")
+        except Exception as err:
+            log(f"3D: no seafloor around ({err})")
     if extent_m is None or not deep_m:
         r0, r1, c0, c1 = frames.disp_extent
         extent_m = max(r1 - r0, c1 - c0) * m_per_unit
@@ -5418,23 +5523,54 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     panel = QWidget()
     row_layout = QHBoxLayout(panel)
     row_layout.addWidget(QLabel("vertical exaggeration"))
+    exag_now = [exag]
+
+    line_rgba = {paths3d: (1.0, 1.0, 0.0, 0.5), tracks3d: (1.0, 1.0, 0.0, 1.0)}
+
+    def _put_lines(layer):
+        segments, z0, dz = lines_3d.get(layer, (np.empty((0, 2, 2)), np.empty(0), np.empty(0)))
+        k = exag_now[0] / m_per_unit
+        layer.data = np.concatenate([np.stack([z0 * k, dz * k], axis=1)[..., None], segments], axis=-1)
+        _color_lines(layer)
+
+    def _color_lines(layer):
+        """yellow, towards deep blue with the depth of each segment's middle when depth tint is on"""
+        _segments, z0, dz = lines_3d.get(layer, (None, np.empty(0), np.empty(0)))
+        if len(z0) == 0:
+            return
+        layer.edge_color = (depth_tinted(line_rgba[layer], z0 + 0.5 * dz, depth_tint["depth"])
+                            if depth_tint["on"] else np.tile(line_rgba[layer], (len(z0), 1)))
+
     def _scale(value):
+        exag_now[0] = value
+        for layer in (paths3d, tracks3d):
+            _put_lines(layer)
         for layer in layers:
-            if layer is paths3d:  # at depth 0 anyway; stretched, napari's upright half of each line hangs down
+            if layer in (paths3d, tracks3d):  # exaggerated in their data: a stretched line's width hangs down
                 continue
             layer.scale = (value * (relief_factor if layer.name == "land relief" else 1), 1, 1)
     # applied once the clicking stops, a typed value on Enter or leaving the field
     row_layout.insertWidget(1, _StepBox(exag, step="log", fast=None, lo=1, hi=100_000, on_change=_scale,
                                         tooltip="Depth drawn this many times deeper than the horizontal scale"))
     _scale(exag)
-    # particles fade to deep blue down to the depth most of them stay above (95th percentile)
-    z_all = np.asarray(frames.extra["z"])
-    z_sample = z_all[:, ::max(1, z_all.shape[1] // 50)]
-    tint_depth = max(float(np.nanpercentile(-z_sample, 95)), 1.0) if np.isfinite(z_sample).any() else 1.0
+    # particles and trajectories fade to deep blue down to the depth most particles stay above; depth_tint:
+    # {"on", "depth", "changed"} shared with the map's trajectories
+    depth_tint = depth_tint if depth_tint is not None else {"on": True}
+    if depth_tint.get("depth") is None:
+        depth_tint["depth"] = depth_tint_depth(frames.extra["z"])
+    tint_depth = depth_tint["depth"]
     tint = QCheckBox("depth tint")
-    tint.setChecked(True)
-    tint.setToolTip(f"Particles darken towards deep blue with depth, fully at {tint_depth:.0f} m")
-    tint.toggled.connect(lambda _on: redraw())
+    tint.setChecked(depth_tint["on"])
+    tint.setToolTip(f"Particles and trajectories darken towards deep blue with depth, fully at {tint_depth:.0f} m")
+
+    def _tint_toggled(on):
+        depth_tint["on"] = on
+        redraw()
+        for layer in (paths3d, tracks3d):
+            _color_lines(layer)
+        if depth_tint.get("changed"):
+            depth_tint["changed"]()
+    tint.toggled.connect(_tint_toggled)
     row_layout.addWidget(tint)
     detail_btn = QPushButton("seafloor detail")
     detail_btn.setToolTip("Rebuild the seafloor in view at Norkyst's full resolution (800 m); "
@@ -5505,8 +5641,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                 points3d.size = np.asarray(points_layer.size)
                 face = np.array(points_layer.face_color, dtype=float)
                 if tint.isChecked():
-                    f = 0.75 * np.clip(np.nan_to_num(-z) / tint_depth, 0.0, 1.0)[:, None]
-                    face[:, :3] = face[:, :3] * (1 - f) + np.array([0.03, 0.15, 0.40]) * f
+                    face = depth_tinted(face, z, tint_depth)
                 points3d.face_color = face
         points3d.refresh()
 
@@ -5658,11 +5793,21 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             dx, dy = np.asarray(event.pos, dtype=float) - pos0
             if turn:
                 _set_view_angles(az0 - 0.3 * dx, el0 - 0.3 * dy)
-            else:
+            else:  # over the ground, not along the screen: tilted, screen-up also points into the depth
                 right = np.cross(v, u)
-                cam.center = tuple(center0 - (dx * right - dy * u) / cam.zoom)
+                right[0] = 0.0
+                forward = np.array([0.0, u[1], u[2]])  # the up direction's horizontal part
+                tilt = max(float(np.hypot(u[1], u[2])), 0.2)  # cos of the tilt: the ground foreshortened
+                right /= max(float(np.linalg.norm(right)), 1e-9)
+                forward /= max(float(np.linalg.norm(forward)), 1e-9)
+                cam.center = tuple(center0 - (dx * right - dy / tilt * forward) / cam.zoom)
             yield
     viewer.mouse_drag_callbacks.append(_turntable)
+
+    def _keep_napari_drag_off(event=None):  # napari turns it back on with the selected layer: it would rotate too
+        if viewer.dims.ndisplay == 3 and cam.mouse_pan:
+            cam.mouse_pan = False
+    cam.events.mouse_pan.connect(_keep_napari_drag_off)
 
     # Up/Down tilt (held: keep tilting), wherever the focus is but in widgets that use them
     from qtpy.QtWidgets import QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QPlainTextEdit, QTextEdit
@@ -5699,13 +5844,26 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     _vectors_off_first()  # built during the first switch to 3D, before napari draws it
     _on_ndisplay()  # built after the switch to 3D: show it now
 
-    def set_paths(segments, width=None):
-        """the map's trajectory segments, (n, 2, 2) row/col start and offset, drawn at depth 0"""
+    def _set_lines(layer, segments, z0, dz, width):
         segments = np.asarray(segments, dtype=float).reshape(-1, 2, 2)
-        paths3d.data = np.concatenate([np.zeros(segments.shape[:2] + (1,)), segments], axis=-1)
+        if z0 is None:  # at the surface
+            z0 = dz = np.zeros(len(segments))
+        lines_3d[layer] = (segments, np.nan_to_num(np.asarray(z0, dtype=float)),
+                           np.nan_to_num(np.asarray(dz, dtype=float)))
+        _put_lines(layer)
         if width is not None:
-            paths3d.edge_width = width
+            layer.edge_width = width
+
+    def set_paths(segments, width=None, z0=None, dz=None):
+        """the map's trajectory segments, (n, 2, 2) row/col start and offset, at depth z0 (m, OpenDrift's z,
+        negative down) going dz; without z0 at the surface"""
+        _set_lines(paths3d, segments, z0, dz, width)
+
+    def set_tracks(segments, z0, dz, width=None):
+        """the selected particles' paths, as set_paths"""
+        _set_lines(tracks3d, segments, z0, dz, width)
     update.set_paths = set_paths
+    update.set_tracks = set_tracks
     update.points3d = points3d
     return update
 
@@ -6606,7 +6764,7 @@ def main():
 
     # coarse GSHHG land around the detailed land (a hole where that is), so the map does not end at the
     # run's box when zoomed out: drawn only, the land tests use the detailed land
-    coarse_deg = float(alibi_config.settings()["land"]["coarse_around_deg"])
+    coarse_deg = coarse_land_deg(args)
     if coarse_deg > 0:
         try:
             coarse = viewer_io.build_coarse_land_mesh(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG,
@@ -6624,7 +6782,9 @@ def main():
                     (xy, *coarse[1:]),
                     name=COARSE_LAND_NAME, colormap="gray", opacity=1.0, contrast_limits=LAND_CONTRAST_LIMITS,
                     metadata={"land_detail_m": viewer_io.COARSE_LAND_TOLERANCE_DEG * 111_000})
-                log(f"Coarse land: {len(coarse[1])} faces, {coarse_deg:g} degrees around the particles")
+                log(f"Coarse land: {len(coarse[1])} faces, " + (
+                    f"a circle {coarse_deg:g} degrees around" if coarse_deg >= viewer_io.COARSE_LAND_CIRCLE_FROM_DEG
+                    else f"a box {coarse_deg:g} degrees beyond (half north and south)") + " the particles")
         except Exception as err:
             log(f"Coarse land skipped ({type(err).__name__}: {err})")
 
@@ -7581,9 +7741,30 @@ def main():
             result["land"] = (_grid_land_names(kind), meshes)
             return result
 
+        conc_colormap = [None]  # the panel's colormap for every concentration layer; None: their own
+        own_colormaps = {}  # id(layer): its own colormap, while another is chosen
+
+        def _set_conc_colormap(name):
+            conc_colormap[0] = name
+            _recolor_conc()
+
+        def _recolor_conc():
+            for upd in (update_concentration, *extra_conc_updates):
+                for layer in getattr(upd, "layers", {}).values():
+                    if layer is None:
+                        continue
+                    if conc_colormap[0] is None:
+                        if id(layer) in own_colormaps:
+                            layer.colormap = own_colormaps.pop(id(layer))
+                    else:
+                        own_colormaps.setdefault(id(layer), layer.colormap)
+                        layer.colormap = NapariColormap(
+                            mpl_colormaps[conc_colormap[0]](np.linspace(0.0, 1.0, 256)), name=conc_colormap[0])
+
         def _apply_concentration(result, settings, t_index):
             target = _conc_target(settings)
             target.apply(result, settings, t_index)
+            _recolor_conc()  # layers made now take the chosen colormap too
             _last_upd[0] = target
             if _filtered_upd:
                 # the set just computed is shown; a filtered one hides every other concentration
@@ -7606,7 +7787,9 @@ def main():
             if "land" in result:
                 names, meshes = result["land"]
                 land_names = all_land_names()
-                shown = [viewer.layers[n] for n in land_names if n in viewer.layers and viewer.layers[n].visible]
+                # (the coarse land around stays: it is the background beyond any detailed land)
+                shown = [viewer.layers[n] for n in land_names
+                         if n != COARSE_LAND_NAME and n in viewer.layers and viewer.layers[n].visible]
                 for name, (land_v, land_f, land_vals) in meshes.items():
                     if len(land_f):
                         viewer.add_surface(
@@ -7676,6 +7859,7 @@ def main():
             viewer_io.available_grids(model_source), panel_start["grid"], panel_start["res_km"], model_source,
             on_log_scale=_set_conc_scale, export=lambda *a, **k: _last_upd[0].export(*a, **k),
             export_dir=str(Path(str(args.input)).parent), coastline=args.coastline, land=panel_start["land"],
+            on_colormap=_set_conc_colormap,
         )
         bind_dock("Concentration", add_dock(conc_panel, name="Concentration", area="left", visible=False))
         if update_concentration.startup is not None:
@@ -7909,13 +8093,16 @@ def main():
     _neighbor_poll_timer.start(100)
 
     view_3d = [None]  # the 3D view's update(t_index), with .set_paths and .points3d, once built
+    # particles (3D) and trajectories (3D and map) towards deep blue with depth; the 3D panel's checkbox
+    depth_tint = {"on": True, "depth": None, "changed": lambda: _tint_map_paths()}
 
     def _build_3d(view=None):
         view_3d[0] = _setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
                                get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
                                redraw=lambda: update_frame(get_current_t_index()), land=land, view=view,
                                on_switched=_switched_3d,
-                               particles_wanted=lambda: view_control.buttons["Particles"].isChecked())
+                               particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
+                               depth_tint=depth_tint)
         update_frame.after.append(view_3d[0])
         QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
         # only in 3D: on the way back to the map they are hidden while the map's are still hidden too
@@ -8251,47 +8438,171 @@ def main():
     # Many trajectories go to one Vectors layer (one segment per pair of consecutive output positions,
     # thinned to at most MAX_SEGMENTS in all): a Shapes path per particle, as shift+click draws, is a
     # Python object each and crashed napari natively at 10000 trajectories.
-    MANY_PATHS, MAX_SEGMENTS = 500, 2_000_000
+    # MAX_SEGMENTS_3D: 395,000 segments over the 3D seafloor crashed GNOME Shell (Wayland), 314,000 did not
+    MANY_PATHS, MAX_SEGMENTS, MAX_SEGMENTS_3D = 500, 2_000_000, 150_000
     many_paths_layer = list_when_used(viewer, keep_screen_width(viewer, napari.layers.Vectors(
         np.empty((0, 2, 2)), name="filtered trajectories", edge_color=[1.0, 1.0, 0.0, 0.5],
         vector_style="line",
     ), 1.0))
+
+    paths_index = [None]  # (rows, output times, kept segments) of the trajectories shown
+    paths_info = {}  # n, n_all, step (output times between points, map), step_3d (3D when coarser), for the canvas
+
+    def _steps_text(n):
+        """n output times as a duration, e.g. "3 h"; "3 output times" without times"""
+        if len(time_values) < 2:
+            return f"{n} output times"
+        minutes = n * float(np.median(np.diff(time_values[:1000])) / np.timedelta64(1, "m"))
+        if minutes >= 2 * 24 * 60 and minutes % (24 * 60) == 0:
+            return f"{minutes / (24 * 60):g} days"
+        return f"{minutes / 60:g} h" if minutes >= 60 else f"{minutes:g} min"
+
+    def _show_paths_info():
+        if not paths_info:
+            set_canvas_status(viewer, "trajectories", "")
+            return
+        text = f"Trajectories: {paths_info['n']:,} of {paths_info['n_all']:,} shown"
+        step, step_3d = paths_info["step"], paths_info.get("step_3d")
+        if step > 1:
+            text += f", simplified: points every {_steps_text(step)}"
+            if step_3d:
+                text += f" ({_steps_text(step_3d)} in 3D)"
+        elif step_3d:
+            text += f", simplified in 3D: points every {_steps_text(step_3d)}"
+        set_canvas_status(viewer, "trajectories", text)
+
+    def _path_segments(rows, cols):
+        """(segments (n, 2, 2) row/col start and offset between the output times cols, which of rows x cols[:-1]
+        they are)"""
+        idx = np.ix_(rows, cols)
+        R, C = frames.row_disp[idx], frames.col_disp[idx]
+        p0 = np.stack([R[:, :-1], C[:, :-1]], axis=-1)
+        d = np.stack([R[:, 1:], C[:, 1:]], axis=-1) - p0
+        ok = np.isfinite(p0).all(axis=-1) & np.isfinite(d).all(axis=-1)
+        return np.stack([p0[ok], d[ok]], axis=1), ok
 
     def _on_show_paths(n_max):
         rows = np.nonzero(frames.row_mask if frames.row_mask is not None else all_has_seed)[0]
         n_all = len(rows)
         if n_all == 0:
             return "no particles to show"
-        if n_all > n_max:
-            rows = np.sort(np.random.default_rng(0).choice(rows, n_max, replace=False))
+        if n_all > n_max:  # the lowest ranked: the particles drawn while playing are taken the same way
+            rows = np.sort(rows[np.argsort(update_frame.play_rank()[rows], kind="stable")[:n_max]])
         log(f"start/target filter: showing {len(rows)} of {n_all} trajectories")
-        if len(rows) <= MANY_PATHS:
+        if len(rows) <= MANY_PATHS:  # selected paths: only their particles drawn already
+            paths_index[0] = None
+            update_frame.draw_only(None)
             many_paths_layer.data = np.empty((0, 2, 2))
             pw = seed_cache.get("pw")
             set_selected(rows, mode="group", label_of={int(r): f"w{pw[r]}" for r in rows} if pw is not None else {})
+            paths_info.update(n=len(rows), n_all=n_all, step=1, step_3d=None)
+            _show_paths_info()
             return f"{len(rows)} trajectories of {n_all} particles"
         set_selected(None)
+        update_frame.draw_only(rows)
         n_time = frames.row_disp.shape[1]
+        paths_index[0] = None
         n_finite = int((n_time - all_first_idx[rows]).sum())
         step = max(1, -(-n_finite // MAX_SEGMENTS))
-        idx = np.ix_(rows, np.arange(0, n_time, step))
-        R, C = frames.row_disp[idx], frames.col_disp[idx]
-        p0 = np.stack([R[:, :-1], C[:, :-1]], axis=-1)
-        d = np.stack([R[:, 1:], C[:, 1:]], axis=-1) - p0
-        ok = np.isfinite(p0).all(axis=-1) & np.isfinite(d).all(axis=-1)
-        many_paths_layer.data = np.stack([p0[ok], d[ok]], axis=1)
+        cols = np.arange(0, n_time, step)
+        segments, ok = _path_segments(rows, cols)
+        paths_index[0] = (rows, cols, ok)  # for their depths in 3D
+        paths_info.update(n=len(rows), n_all=n_all, step=step, step_3d=None)
+        many_paths_layer.data = segments
         log(f"start/target filter: {int(ok.sum())} trajectory segments (every {step}. output time)")
         return (f"{len(rows)} trajectories of {n_all} particles"
                 + (f", every {step}. output time" if step > 1 else ""))
 
     def _on_hide_paths():
+        paths_index[0] = None
+        paths_info.clear()
+        _show_paths_info()
+        update_frame.draw_only(None)
         many_paths_layer.data = np.empty((0, 2, 2))
         set_selected(None)
 
-    def _paths_to_3d(event=None):  # the same trajectories at the surface of the 3D view
-        if view_3d[0] is not None:
-            view_3d[0].set_paths(many_paths_layer.data, many_paths_layer.edge_width)
+    def _paths_depth(index=None):
+        """(z start, z offset) of each trajectory segment shown (or of index: rows, cols, ok), m; (None, None)
+        without depths"""
+        index = index or paths_index[0]
+        if index is None or not len(many_paths_layer.data) or not frames.load_if_fits("z"):
+            return None, None
+        rows, cols, ok = index
+        if index is paths_index[0] and int(ok.sum()) != len(many_paths_layer.data):
+            return None, None
+        z = np.asarray(frames.extra["z"][np.ix_(rows, cols)], dtype=float)
+        return z[:, :-1][ok], (z[:, 1:] - z[:, :-1])[ok]
+
+    def _tint_map_paths():
+        """the map's trajectories yellow, towards deep blue with depth when depth tint is on; after napari has
+        updated the layer (hidden, e.g. in 3D, it does not: colours set then fail), so later and only when shown"""
+        QTimer.singleShot(0, _tint_map_paths_now)
+
+    def _tint_map_paths_now():
+        if not many_paths_layer.visible:
+            return
+        n = len(many_paths_layer.data)
+        if n == 0:
+            return
+        z0, dz = _paths_depth() if depth_tint["on"] else (None, None)
+        if z0 is None:
+            many_paths_layer.edge_color = np.tile([1.0, 1.0, 0.0, 0.5], (n, 1))
+            return
+        if depth_tint["depth"] is None:
+            depth_tint["depth"] = depth_tint_depth(frames.extra["z"])
+        many_paths_layer.edge_color = depth_tinted([1.0, 1.0, 0.0, 0.5], z0 + 0.5 * dz, depth_tint["depth"])
+
+    def _paths_to_3d(event=None):  # the same trajectories in the 3D view, at the particles' depth
+        _tint_map_paths()
+        paths_info.pop("step_3d", None)
+        _show_paths_info()
+        if view_3d[0] is None:
+            return
+        segments = many_paths_layer.data
+        z0, dz = _paths_depth()
+        if len(segments) > MAX_SEGMENTS_3D and paths_index[0] is not None:
+            # only then: all the trajectories, between fewer output times
+            rows, cols, _ok = paths_index[0]
+            every = -(-len(segments) // MAX_SEGMENTS_3D)
+            while True:
+                coarse = cols[::every]
+                segments, ok = _path_segments(rows, coarse)
+                if len(segments) <= MAX_SEGMENTS_3D or every >= len(cols) // 2:
+                    break
+                every += 1
+            z0, dz = _paths_depth((rows, coarse, ok))
+            step = int(coarse[1] - coarse[0]) if len(coarse) > 1 else 1
+            log(f"3D: {len(segments)} trajectory segments (every {step}. output time, at most {MAX_SEGMENTS_3D})")
+            if paths_info:
+                paths_info["step_3d"] = step
+                _show_paths_info()
+        view_3d[0].set_paths(segments, many_paths_layer.edge_width, z0, dz)
+        _selected_to_3d()
     many_paths_layer.events.data.connect(_paths_to_3d)
+    many_paths_layer.events.visible.connect(lambda event: many_paths_layer.visible and _tint_map_paths())
+
+    def _selected_to_3d(event=None):  # the selected paths too, at depth (the map's flat ones hidden in 3D)
+        if view_3d[0] is None or not hasattr(view_3d[0], "set_tracks"):
+            return
+        segments, z0, dz = [], [], []
+        rows = set_selected.path_rows()
+        if len(rows) == len(path_layer.data):
+            for row, path in zip(rows, path_layer.data):
+                finite = np.isfinite(frames.lon[row, :]) & np.isfinite(frames.lat[row, :])
+                z = (np.asarray(frames.extra["z"][row, :], dtype=float)[finite] if "z" in frames.extra
+                     else np.zeros(int(finite.sum())))
+                path = np.asarray(path, dtype=float)[:, -2:]
+                if len(z) != len(path) or len(path) < 2:
+                    continue
+                segments.append(np.stack([path[:-1], np.diff(path, axis=0)], axis=1))
+                z0.append(z[:-1])
+                dz.append(np.diff(z))
+        width = np.asarray(path_layer.edge_width, dtype=float)
+        view_3d[0].set_tracks(np.concatenate(segments) if segments else np.empty((0, 2, 2)),
+                              np.concatenate(z0) if z0 else np.empty(0), np.concatenate(dz) if dz else np.empty(0),
+                              float(width.max()) if width.size else None)
+    path_layer.events.data.connect(_selected_to_3d)
+    path_layer.events.edge_width.connect(_selected_to_3d)
 
     seed_filter_control = SeedFilterControl(_on_seed_filter, _on_draw, _on_clear_areas,
                                             workers=args.start_workers, has_workers="pid_worker" in ds.variables)
@@ -8327,8 +8638,8 @@ def main():
         switching[0] = False
 
     def _particles_after_switch(event=None):  # back on the map: its particles as the button says
-        # in 3D the trajectories are the map's, drawn flat at the surface
-        paths_btn.setText("Trajectories (2D)" if viewer.dims.ndisplay == 3 else "Trajectories")
+        # the selected paths: in 3D their copy at depth
+        path_layer.visible = viewer.dims.ndisplay != 3 or view_3d[0] is None or not hasattr(view_3d[0], "set_tracks")
         if viewer.dims.ndisplay != 3:
             switching[0] = True
             QTimer.singleShot(200, _particles_back)

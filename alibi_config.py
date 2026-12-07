@@ -46,7 +46,7 @@ DEFAULTS = {
         "concentration": "auto",
     },
     "land": {
-        "coarse_around_deg": 20,  # coarse GSHHG land this far (great circle) around the particles; 0: none
+        "coarse_around_deg": 10,  # coarse GSHHG land in a lon/lat box this many degrees beyond the particles east-west, half north-south (from 45: a circle around them); 0: none
     },
 }
 
