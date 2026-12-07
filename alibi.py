@@ -1288,9 +1288,9 @@ def parse_args():
                         "is still only lazy-loaded on first toggle-visible "
                         "once this flag adds the layer).")
     p.add_argument("--3d", dest="three_d", type=float, nargs="?", const=0.0, default=None, metavar="EXAG",
-                   help="3D view (napari's 2D/3D button): particles at their depth over Norkyst's "
-                        "seafloor, depth exaggerated EXAG times (default: auto, the deep seafloor "
-                        "a tenth of the particles' extent; adjustable in the 3D panel). Clicks, "
+                   help="3D view (napari's 2D/3D button): particles at their depth over the seafloor "
+                        "(Norkyst's, else ETOPO1's), depth exaggerated EXAG times (default: auto, the depth "
+                        "range at 5%% of the width, at most 100; adjustable in the 3D panel). Clicks, "
                         "drawing and the other layers stay as in 2D, in the surface plane. Without "
                         "--3d, it is built at the first press of napari's 2D/3D button instead of at start.")
     p.add_argument("--show-bathymetry", action="store_true",
@@ -5306,7 +5306,20 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         layers.append(seafloor)
         log(f"3D: seafloor of {len(lon)} points, {len(faces)} faces")
     except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
-        log(f"3D: no seafloor ({err})")
+        log(f"3D: no Norkyst seafloor ({err})")
+        try:  # elsewhere ETOPO1's (the land relief's data)
+            lon, lat, depth, faces = viewer_io.build_etopo_seafloor(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG)
+            row, col = to_display_xy(lon, lat, projection)
+            extent_m = max(np.ptp(row), np.ptp(col)) * m_per_unit
+            deep_m = float(np.percentile(depth[depth > 0], 99)) if np.any(depth > 0) else None
+            seafloor = napari.layers.Surface(
+                _seafloor_mesh(depth, row, col, faces, m_per_unit), name="seafloor (ETOPO1)", shading="smooth",
+                colormap=NapariColormap([[0.75, 0.88, 0.97, 1.0], [0.03, 0.15, 0.40, 1.0]], name="sea depth"),
+                contrast_limits=(0.0, deep_m or max(float(depth.max()), 1.0)))
+            layers.append(seafloor)
+            log(f"3D: ETOPO1 seafloor of {len(lon)} points, {len(faces)} faces")
+        except Exception as err:
+            log(f"3D: no seafloor ({err})")
     relief_factor = 0.08  # land heights at 1/12.5 of the depth exaggeration: mountains stay hills
     try:
         try:
@@ -5336,7 +5349,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         finite = np.isfinite(frames.row_disp)
         extent_m = max(np.ptp(frames.row_disp[finite]), np.ptp(frames.col_disp[finite])) * m_per_unit
         deep_m = max(float(np.nanmax(-np.asarray(frames.extra["z"]))), 1.0)
-    exag = args.three_d or float(np.clip(round(0.05 * extent_m / deep_m), 1, 10_000))
+    exag = args.three_d or float(np.clip(round(0.05 * extent_m / deep_m), 1, 100))  # shallow runs: not 10000s
     log(f"3D: vertical exaggeration {exag:g} (extent {extent_m / 1000:.0f} km, deep {deep_m:.0f} m)")
 
     panel = QWidget()
@@ -5785,6 +5798,10 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         return along, across
 
     def _draw_band():
+        if viewer.dims.ndisplay == 3:  # napari cannot add 2D shapes in 3D: drawn back on the map
+            state["band_pending"] = True
+            return
+        state["band_pending"] = False
         geom, half = state["geom"], state["width"] / 2
         band_layer.data = []
         if geom is None:
@@ -5798,6 +5815,9 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             r_lon, r_lat = geom["to_m"].transform(ring[:, 0], ring[:, 1], direction="INVERSE")
             polys.append(np.column_stack(to_display_xy(r_lon, r_lat, projection)))
         band_layer.add_polygons(polys)
+
+    viewer.dims.events.ndisplay.connect(
+        lambda event: QTimer.singleShot(0, _draw_band) if viewer.dims.ndisplay == 2 and state.get("band_pending") else None)
 
     def _in_band(rows, t_index):
         """(index into rows, distance along the transect in m) of the rows inside the band at t_index"""
@@ -7738,7 +7758,9 @@ def main():
                                particles_wanted=lambda: view_control.buttons["Particles"].isChecked())
         update_frame.after.append(view_3d[0])
         QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
-        view_3d[0].points3d.events.visible.connect(lambda event: view_control.sync())
+        # only in 3D: on the way back to the map they are hidden while the map's are still hidden too
+        view_3d[0].points3d.events.visible.connect(
+            lambda event: view_control.sync() if viewer.dims.ndisplay == 3 else None)
     update_transect = _setup_transect(viewer, frames, projection, points_layer, get_current_rows,
                                       get_current_t_index, add_dock, time_labels, viewer_io.species_names(ds),
                                       args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter()))
@@ -8145,6 +8167,8 @@ def main():
         switching[0] = False
 
     def _particles_after_switch(event=None):  # back on the map: its particles as the button says
+        # in 3D the trajectories are the map's, drawn flat at the surface
+        paths_btn.setText("Trajectories (2D)" if viewer.dims.ndisplay == 3 else "Trajectories")
         if viewer.dims.ndisplay != 3:
             switching[0] = True
             QTimer.singleShot(200, _particles_back)

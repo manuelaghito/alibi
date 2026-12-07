@@ -1570,6 +1570,25 @@ def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float
             np.concatenate([p[3] + o for p, o in zip(parts, offsets)]).astype(np.int32), outer_sea)
 
 
+def build_etopo_seafloor(bounds: tuple, *, margin_deg: float = 0.0, max_vertices: int = 1_000_000):
+    """ETOPO1's seafloor for the 3D view where no model grid has one, every 1 arc-minute or more (at most
+    about max_vertices): (lon, lat, depth, faces) as build_seafloor_surface, depth in m (positive down) at
+    sea and 0 on land, faces where a corner is at sea"""
+    lat0, lat1 = np.floor(bounds[0] - margin_deg), np.ceil(bounds[1] + margin_deg)
+    lon0, lon1 = np.floor(bounds[2] - margin_deg), np.ceil(bounds[3] + margin_deg)
+    stride = max(1, int(np.ceil(np.sqrt((lat1 - lat0) * (lon1 - lon0) * 3600 / max_vertices))))
+    e_lat, e_lon, altitude = _etopo_heights(lat0, lat1, lon0, lon1, stride)
+    depth = np.clip(-altitude.astype(np.float32), 0, None)
+    lat, lon = np.meshgrid(e_lat, e_lon, indexing="ij")
+    sea = depth > 0
+    idx = np.arange(depth.size).reshape(depth.shape)
+    quad = sea[:-1, :-1] | sea[:-1, 1:] | sea[1:, :-1] | sea[1:, 1:]
+    a, b = idx[:-1, :-1][quad], idx[:-1, 1:][quad]
+    c, d = idx[1:, :-1][quad], idx[1:, 1:][quad]
+    faces = np.concatenate([np.column_stack([a, b, d]), np.column_stack([a, d, c])]).astype(np.int32)
+    return lon.ravel(), lat.ravel(), depth.ravel(), faces
+
+
 def build_seafloor_surface(bounds: tuple = None, *, margin_deg: float = 0.0, max_vertices: int = 1_000_000,
                            with_index: bool = False, with_land_faces: bool = False):
     """Norkyst's seafloor for the 3D view, on its rho points (every few, for at most about
