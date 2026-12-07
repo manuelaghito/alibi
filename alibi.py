@@ -2372,7 +2372,8 @@ class ViewControl(QWidget):
             "Concentration": "The Concentration panel: concentration maps, their grid and period",
             "Particles": "Show or hide the particles on the map",
             "3D": "Switch between the map and the 3D view: particles at their depth over the seafloor "
-                  "(as napari's 2D/3D button)",
+                  "(as napari's 2D/3D button). In 3D, drag pans; Shift+, Ctrl+ or right-drag turns and tilts; "
+                  "Up/Down tilt",
             "Trajectories": "The paths of the filtered particles (Filter panel), at most the number below",
             "Transect": "The Transect panel: particles and concentration along a line drawn on the map",
             "Inspector": "The Particle inspector: a clicked particle's variables over time"}
@@ -5610,35 +5611,67 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         cam.center = (0.0, r, c) if viewer.dims.ndisplay == 3 else (r, c)
         cam.zoom = zoom
 
-    # Turntable instead of napari's free (arcball) rotation, which tips the sea surface when dragged
-    # near the panel's edge: a horizontal drag turns around the vertical, a vertical drag tilts
-    # (up: towards a side view, down: back to straight down), Shift+drag pans; the wheel zooms as before.
+    # Drag pans, as on the map (and in Google Earth); Shift+, Ctrl+ or right-drag is a turntable
+    # instead of napari's free (arcball) rotation, which tips the sea surface when dragged near the
+    # panel's edge: a horizontal drag turns around the vertical, a vertical drag tilts (up: towards a
+    # side view, down: back to straight down); the Up/Down keys tilt too; the wheel zooms as before.
+    def _view_angles():
+        """(azimuth, elevation from straight down) in degrees, of the current view"""
+        v = np.asarray(cam.view_direction, dtype=float)
+        u = np.asarray(cam.up_direction, dtype=float)
+        el = float(np.degrees(np.arccos(np.clip(-v[0], -1.0, 1.0))))
+        h = u if el < 1.0 else v - v[0] * np.array([1.0, 0.0, 0.0])
+        return float(np.degrees(np.arctan2(h[2], h[1]))), float(np.clip(el, 0.0, 89.0))
+
+    def _set_view_angles(az, el):
+        az, el = np.radians(az), np.radians(np.clip(el, 0.0, 89.0))
+        hor = np.array([0.0, np.cos(az), np.sin(az)])
+        vert = np.array([1.0, 0.0, 0.0])
+        cam.set_view_direction(tuple(-np.cos(el) * vert + np.sin(el) * hor), tuple(np.cos(el) * hor + np.sin(el) * vert))
+
     def _turntable(viewer_, event):
         if viewer.dims.ndisplay != 3:
             return
         v = np.asarray(cam.view_direction, dtype=float)
         u = np.asarray(cam.up_direction, dtype=float)
-        el0 = float(np.degrees(np.arccos(np.clip(-v[0], -1.0, 1.0))))
-        h = u if el0 < 1.0 else v - v[0] * np.array([1.0, 0.0, 0.0])
-        az0 = float(np.degrees(np.arctan2(h[2], h[1])))
-        el0 = float(np.clip(el0, 0.0, 89.0))
+        az0, el0 = _view_angles()
         center0 = np.asarray(cam.center, dtype=float)
         pos0 = np.asarray(event.pos, dtype=float)
-        pan = "Shift" in event.modifiers
+        turn = event.button == 2 or "Shift" in event.modifiers or "Control" in event.modifiers
         yield
         while event.type == "mouse_move":
             dx, dy = np.asarray(event.pos, dtype=float) - pos0
-            if pan:
+            if turn:
+                _set_view_angles(az0 - 0.3 * dx, el0 - 0.3 * dy)
+            else:
                 right = np.cross(v, u)
                 cam.center = tuple(center0 - (dx * right - dy * u) / cam.zoom)
-            else:
-                az, el = np.radians(az0 - 0.3 * dx), np.radians(np.clip(el0 - 0.3 * dy, 0.0, 89.0))
-                hor = np.array([0.0, np.cos(az), np.sin(az)])
-                vert = np.array([1.0, 0.0, 0.0])
-                cam.set_view_direction(tuple(-np.cos(el) * vert + np.sin(el) * hor),
-                                                 tuple(np.cos(el) * hor + np.sin(el) * vert))
             yield
     viewer.mouse_drag_callbacks.append(_turntable)
+
+    # Up/Down tilt (held: keep tilting), wherever the focus is but in widgets that use them
+    from qtpy.QtWidgets import QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QPlainTextEdit, QTextEdit
+
+    class _TiltKeys(QObject):
+        def eventFilter(self, obj, event):
+            if (event.type() != QEvent.KeyPress or event.key() not in (Qt.Key_Up, Qt.Key_Down)
+                    or event.modifiers() & ~Qt.KeypadModifier or viewer.dims.ndisplay != 3):
+                return False
+            main_window = getattr(viewer.window, "_qt_window", None)
+            focus = QApplication.focusWidget()
+            if (main_window is None or QApplication.activePopupWidget() is not None
+                    or QApplication.activeWindow() is not main_window):
+                return False
+            if isinstance(focus, (QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit, QComboBox,
+                                  QAbstractItemView, QAbstractSlider)) or (
+                    focus is not None and isinstance(focus.parent(), (QAbstractSpinBox, QComboBox))):
+                return False
+            az, el = _view_angles()
+            _set_view_angles(az, el + (3.0 if event.key() == Qt.Key_Up else -3.0))  # up: towards a side view
+            return True
+
+    _tilt_keys = _TiltKeys(panel)
+    QApplication.instance().installEventFilter(_tilt_keys)
 
     def _only_in_3d(event=None):
         if points3d.visible and viewer.dims.ndisplay != 3:

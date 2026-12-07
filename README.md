@@ -170,7 +170,7 @@ the mouse. The View panel's Trajectories button draws the paths of the filtered 
 | Ctrl+Shift+click | The same, over the other time window (whole run / period shown) |
 | Click in an inspector plot | Jumps to that time |
 | Left / Right arrow | One output time back / forward; hold to play |
-| View panel's 3D button, or napari's 2D/3D | Switches view; in 3D, drag turns, Shift+drag pans, the wheel zooms |
+| View panel's 3D button, or napari's 2D/3D | Switches view; in 3D, drag pans as on the map, Shift+, Ctrl+ or right-drag turns and tilts, Up/Down tilt, the wheel zooms |
 | View panel's Zen button, or F11 | Only the map, full screen; Space plays and pauses; Esc or F11 back |
 | Filter panel | Draw Start (where particles started) and Target (where they passed) boxes or polygons with the mouse |
 
