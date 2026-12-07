@@ -45,6 +45,9 @@ DEFAULTS = {
         # "auto" local when the run's folder is on a network filesystem (NFS, GPFS...), else next to it
         "concentration": "auto",
     },
+    "land": {
+        "coarse_around_deg": 40,  # coarse GSHHG land this far (great circle) around the particles; 0: none
+    },
 }
 
 _settings = None

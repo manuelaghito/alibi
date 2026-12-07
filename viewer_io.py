@@ -1196,9 +1196,19 @@ _COASTLINE_POLYGONS: dict = {}  # coastline -> (polygons, STRtree)
 _LANDMASKS: dict = {}  # coastline -> RoaringLandmask
 
 
-def _landmask_provider():
+def _landmask_provider(coastline=None):
     from roaring_landmask import LandmaskProvider
-    return {"gshhg": LandmaskProvider.Gshhg, "osm": LandmaskProvider.Osm}[COASTLINE]
+    return {"gshhg": LandmaskProvider.Gshhg, "osm": LandmaskProvider.Osm}[coastline or COASTLINE]
+
+
+def _coastline_polygons(coastline):
+    """(polygons, STRtree) of roaring_landmask's coastline (made once)"""
+    import shapely
+    from roaring_landmask import Shapes
+    if coastline not in _COASTLINE_POLYGONS:
+        parts = shapely.get_parts(shapely.from_wkb(Shapes.wkb(_landmask_provider(coastline))))
+        _COASTLINE_POLYGONS[coastline] = (parts, shapely.STRtree(parts))
+    return _COASTLINE_POLYGONS[coastline]
 
 
 def roaring_landmask():
@@ -1215,7 +1225,7 @@ def _gshhg_vector_land_mesh(lat_min, lat_max, lon_min, lon_max):
     box and triangulated, as build_land_mesh; None when shapely can't triangulate (< 2.1)"""
     try:
         import shapely
-        from roaring_landmask import Shapes
+        from roaring_landmask import Shapes  # noqa: F401 (there: _coastline_polygons)
     except ImportError as err:
         MESSAGE(f"{COASTLINE_NAMES[COASTLINE]} land drawn as a raster: {err}")
         return None
@@ -1223,10 +1233,7 @@ def _gshhg_vector_land_mesh(lat_min, lat_max, lon_min, lon_max):
         MESSAGE(f"{COASTLINE_NAMES[COASTLINE]} land drawn as a raster (~600 cells across): shapely {shapely.__version__} cannot "
                 "triangulate the coastline polygons, that needs shapely >= 2.1")
         return None
-    if COASTLINE not in _COASTLINE_POLYGONS:
-        parts = shapely.get_parts(shapely.from_wkb(Shapes.wkb(_landmask_provider())))
-        _COASTLINE_POLYGONS[COASTLINE] = (parts, shapely.STRtree(parts))
-    parts, tree = _COASTLINE_POLYGONS[COASTLINE]
+    parts, tree = _coastline_polygons(COASTLINE)
     clipped = shapely.clip_by_rect(parts[tree.query(shapely.box(lon_min, lat_min, lon_max, lat_max))],
                                    lon_min, lat_min, lon_max, lat_max)
     clipped = shapely.get_parts(clipped[~shapely.is_empty(clipped)])
@@ -1240,6 +1247,79 @@ def _gshhg_vector_land_mesh(lat_min, lat_max, lon_min, lon_max):
     faces = np.arange(len(lonlat), dtype=np.int32).reshape(-1, 3)
     MESSAGE(f"{COASTLINE_NAMES[COASTLINE]} land: {len(clipped)} coastline polygons, {len(faces)} triangles")
     return lonlat[:, ::-1].copy(), faces, np.ones(len(lonlat), dtype=np.float32)
+
+
+COARSE_LAND_TOLERANCE_DEG = 0.03  # the coarse land's coastline simplified to ~3 km
+
+
+def build_coarse_land_mesh(bounds: tuple, *, margin_deg: float = 0.0, around_deg: float = 40.0):
+    """GSHHG land simplified to ~3 km within around_deg (great-circle distance) of bounds' centre, cut in a
+    circle in an equal-area projection centred there, with a hole where the detailed land is (bounds +
+    margin_deg): as build_land_mesh, cached in GRID_CACHE_DIR; None without shapely >= 2.1"""
+    try:
+        import shapely
+    except ImportError:
+        return None
+    if not hasattr(shapely, "constrained_delaunay_triangles"):
+        return None
+    from pyproj import Transformer
+    lat_min, lat_max, lon_min, lon_max = bounds
+    hole = (lat_min - margin_deg, lat_max + margin_deg, lon_min - margin_deg, lon_max + margin_deg)
+    lat_c, lon_c = 0.5 * (lat_min + lat_max), 0.5 * (lon_min + lon_max)
+    around_deg = min(float(around_deg), 170.0)
+    params = [round(v, 3) for v in (*hole, lat_c, lon_c, around_deg, COARSE_LAND_TOLERANCE_DEG)]
+    key = hashlib.sha1(json.dumps(params).encode()).hexdigest()[:12]
+    path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), "coarse_land", f"gshhg_{key}.npz")
+    if os.path.exists(path):
+        with np.load(path) as cached:
+            return cached["vertices"], cached["faces"], cached["values"]
+    # the circle's lon/lat bounding box (all longitudes when it reaches a pole)
+    lat0, lat1 = max(lat_c - around_deg, -90.0), min(lat_c + around_deg, 90.0)
+    if around_deg >= 90.0 - abs(lat_c):
+        lon0, lon1 = -180.0, 180.0
+    else:
+        half = np.degrees(np.arcsin(np.sin(np.radians(around_deg)) / np.cos(np.radians(lat_c))))
+        lon0, lon1 = lon_c - half, lon_c + half
+    boxes = [shapely.box(max(lon0, -180.0), lat0, min(lon1, 180.0), lat1)]
+    if lon0 < -180.0:
+        boxes.append(shapely.box(lon0 + 360.0, lat0, 180.0, lat1))
+    if lon1 > 180.0:
+        boxes.append(shapely.box(-180.0, lat0, lon1 - 360.0, lat1))
+    parts, tree = _coastline_polygons("gshhg")
+    land = shapely.intersection(parts[tree.query(shapely.union_all(boxes))], shapely.union_all(boxes))
+    land = shapely.simplify(land[~shapely.is_empty(land)], COARSE_LAND_TOLERANCE_DEG, preserve_topology=True)
+    # off: the detailed land's box, and the far side around the antipode (the projection's singular point)
+    off = [shapely.box(hole[2], hole[0], hole[3], hole[1])]
+    far = min(180.0 - around_deg - 5.0, 10.0)
+    if far > 0:
+        lat_a, lon_a = -lat_c, lon_c + 180.0 if lon_c <= 0 else lon_c - 180.0
+        width = 180.0 if abs(lat_a) + far >= 90.0 else min(far / np.cos(np.radians(abs(lat_a) + far)), 180.0)
+        for shift in (-360.0, 0.0, 360.0):
+            off.append(shapely.box(lon_a - width + shift, lat_a - far, lon_a + width + shift, lat_a + far))
+    land = shapely.difference(land, shapely.union_all(off))
+    land = shapely.get_parts(land[~shapely.is_empty(land)])
+    land = land[(shapely.get_type_id(land) == 3) & (shapely.area(land) > COARSE_LAND_TOLERANCE_DEG ** 2)]
+    vertices, faces = np.empty((0, 2)), np.empty((0, 3), dtype=np.int32)
+    if len(land):
+        proj = f"+proj=laea +lat_0={lat_c} +lon_0={lon_c} +R=6371007 +units=m +no_defs"
+        to_xy = Transformer.from_crs("EPSG:4326", proj, always_xy=True)
+        land = shapely.transform(shapely.segmentize(land, 0.5), lambda c: np.column_stack(to_xy.transform(c[:, 0], c[:, 1])))
+        disk = shapely.Point(0.0, 0.0).buffer(2 * 6371007 * np.sin(np.radians(around_deg) / 2), quad_segs=90)
+        land = shapely.get_parts(shapely.intersection(shapely.make_valid(land), disk))
+        land = land[(shapely.get_type_id(land) == 3) & ~shapely.is_empty(land)]
+        if len(land):
+            triangles = shapely.get_parts(shapely.constrained_delaunay_triangles(shapely.multipolygons(land)))
+            xy = shapely.get_coordinates(triangles).reshape(-1, 4, 2)[:, :3].reshape(-1, 2)
+            lon, lat = to_xy.transform(xy[:, 0], xy[:, 1], direction="INVERSE")
+            vertices = np.column_stack([lat, lon])
+            faces = np.arange(len(vertices), dtype=np.int32).reshape(-1, 3)
+    values = np.ones(len(vertices), dtype=np.float32)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        np.savez(path, vertices=vertices, faces=faces, values=values)
+    except OSError as err:
+        MESSAGE(f"coarse land not cached ({err})")
+    return vertices, faces, values
 
 
 def build_gshhg_land_mesh(bounds: tuple, *, margin_deg: float = 0.0) -> tuple:

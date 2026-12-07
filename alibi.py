@@ -772,10 +772,14 @@ PERIOD_MODES = ("hourly", "2-hourly", "3-hourly", "6-hourly", "12-hourly", "dail
 
 LAND_LAYER_NAMES = {"norkyst": "land (Norkyst)", "model": "land (model)", "gshhg": "land (GSHHG)",
                     "topaz5": "land (TOPAZ5)"}
+COARSE_LAND_NAME = "land (GSHHG, coarse)"  # around the detailed land, for the view zoomed out
+
+
 def all_land_names():
     """Names of every land layer the viewer makes (both coastlines, whichever is current)"""
     coastlines = [f"land ({name})" for name in viewer_io.COASTLINE_NAMES.values()]
-    return tuple(dict.fromkeys(["land (TOPAZ5 beyond Norkyst)", *LAND_LAYER_NAMES.values(), *coastlines]))
+    return tuple(dict.fromkeys([COARSE_LAND_NAME, "land (TOPAZ5 beyond Norkyst)", *LAND_LAYER_NAMES.values(),
+                                *coastlines]))
 
 
 LAND_CONTRAST_LIMITS = (0.0, 1.6)  # land meshes are all 1.0: mid grey with the gray colormap
@@ -6419,6 +6423,30 @@ def main():
     # projected CRS the equivalent negation is applied to projected y
     # instead, see to_display_xy's own docstring -- "north up" isn't a
     # single fixed direction for e.g. a pole-centered projection).
+
+    # coarse GSHHG land around the detailed land (a hole where that is), so the map does not end at the
+    # run's box when zoomed out: drawn only, the land tests use the detailed land
+    coarse_deg = float(alibi_config.settings()["land"]["coarse_around_deg"])
+    if coarse_deg > 0:
+        try:
+            coarse = viewer_io.build_coarse_land_mesh(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG,
+                                                      around_deg=coarse_deg)
+            if coarse is not None and len(coarse[1]):
+                xy = np.column_stack(to_display_xy(coarse[0][:, 1], coarse[0][:, 0], projection))
+                # no unplaced points, and with --projection latlon no triangles across the date line (in an
+                # azimuthal projection those around a pole are fine)
+                keep = np.isfinite(xy[coarse[1]]).all(axis=(1, 2))
+                if args.projection == "latlon":
+                    keep &= np.ptp(coarse[0][coarse[1], 1], axis=1) < 180.0
+                coarse = (coarse[0], coarse[1][keep], coarse[2])
+            if coarse is not None and len(coarse[1]):
+                viewer.add_surface(
+                    (xy, *coarse[1:]),
+                    name=COARSE_LAND_NAME, colormap="gray", opacity=1.0, contrast_limits=LAND_CONTRAST_LIMITS,
+                    metadata={"land_detail_m": viewer_io.COARSE_LAND_TOLERANCE_DEG * 111_000})
+                log(f"Coarse land: {len(coarse[1])} faces, {coarse_deg:g} degrees around the particles")
+        except Exception as err:
+            log(f"Coarse land skipped ({type(err).__name__}: {err})")
 
     # TOPAZ landmask layer: added FIRST, so it sits BELOW the Norkyst layer
     # below (napari stacks later-added layers in front of earlier ones).
