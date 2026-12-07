@@ -5268,6 +5268,8 @@ def _seafloor_mesh(depth, row, col, faces, m_per_unit):
     return (np.column_stack([-z / m_per_unit, row, col]), faces, depth)
 
 
+TRANSECT_MIN_S = 0.25  # the transect plot redrawn at most 4 times a second while playing
+
 LAND_3D_COLORS = [[0.93, 0.85, 0.55, 1.0], [0.72, 0.55, 0.30, 1.0], [0.45, 0.30, 0.15, 1.0]]  # sand to brown
 
 
@@ -5906,9 +5908,25 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         state["conc_cache"] = (key, out)
         return out
 
-    def update(t_index=None):
+    # frame updates (playback, held arrows) at most every TRANSECT_MIN_S, the latest frame then: a full
+    # matplotlib redraw per frame held the map back; other updates at once
+    throttle = {"last": 0.0, "pending": None}
+    throttle_timer = QTimer(dock)
+    throttle_timer.setSingleShot(True)
+    throttle_timer.timeout.connect(lambda: update(throttle["pending"], now=True))
+
+    def update(t_index=None, now=False):
         if not dock.isVisible():
             return
+        if t_index is not None and not now:
+            wait = throttle["last"] + TRANSECT_MIN_S - time.monotonic()
+            if wait > 0:
+                throttle["pending"] = t_index
+                if not throttle_timer.isActive():
+                    throttle_timer.start(int(wait * 1000) + 1)
+                return
+        throttle_timer.stop()
+        throttle["last"] = time.monotonic()
         t_index = get_current_t_index() if t_index is None else t_index
         geom = state["geom"]
         figure.clear()
@@ -5924,7 +5942,13 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         if show in ("concentration", "both"):
             x_km, z_edges, conc, label = _conc_section(t_index)
             top = np.nanmax(conc) if np.isfinite(conc).any() else 0.0
+            # the colour range kept while playing, raised only when a time step goes above it; anew for
+            # another transect, band width or concentration
+            key = (id(geom), state["width"], label)
+            if state.get("conc_top_key") != key or top > state.get("conc_top", 0.0):
+                state["conc_top_key"], state["conc_top"] = key, top
             if top > 0:
+                top = state["conc_top"]
                 mesh = ax.pcolormesh(x_km, z_edges, np.where(conc > 0, conc, np.nan), cmap="YlOrRd",
                                      norm=LogNorm(vmin=top / 1e4, vmax=top), zorder=1)
                 figure.colorbar(mesh, ax=ax, label=f"{WATER_CONCENTRATION_UNITS} ({label})", pad=0.01)
