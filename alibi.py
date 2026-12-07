@@ -8214,6 +8214,29 @@ def main():
         QTimer.singleShot(500, _check)
 
     QTimer.singleShot(500, _maximize)
+
+    started_view = []  # (center, zoom) alibi set, to tell if the user has moved since
+
+    def _start_view():
+        """the particles' extent (over the whole run) in the middle, about a fifth of the map's area; again
+        after the window's last resize (maximizing, panels), unless the view was moved meanwhile"""
+        cam = _camera(viewer)
+        if started_view and (tuple(np.round(cam.center[-2:], 6)), round(float(cam.zoom), 9)) != started_view[0]:
+            return
+        finite = np.isfinite(frames.row_disp) & np.isfinite(frames.col_disp)
+        if not finite.any():
+            return
+        r, c = frames.row_disp[finite], frames.col_disp[finite]
+        canvas = viewer.window._qt_viewer.canvas.native
+        height, width = max(canvas.height(), 1), max(canvas.width(), 1)
+        extent_r, extent_c = max(np.ptp(r), 1e-6), max(np.ptp(c), 1e-6)
+        zoom = min(np.sqrt(height * width / (5.0 * extent_r * extent_c)),
+                   0.9 * min(height / extent_r, width / extent_c))
+        cam.center = (0.5 * (r.min() + r.max()), 0.5 * (c.min() + c.max()))
+        cam.zoom = float(zoom)
+        started_view[:] = [(tuple(np.round(cam.center[-2:], 6)), round(float(cam.zoom), 9))]
+    QTimer.singleShot(1200, _start_view)  # once the window is maximized and the panels are in place
+    QTimer.singleShot(2500, _start_view)  # and after a late resize (slow window managers)
     # napari's layer controls and layer list start hidden (Window menu); after the window has
     # restored its saved layout
     QTimer.singleShot(600, lambda: (viewer.window._qt_viewer.dockLayerControls.setVisible(False),
