@@ -590,13 +590,15 @@ def sprite_markers(viewer, points_layer):
             log(f"sprites: drawing failed:\n{traceback.format_exc()}")
 
     redraw = _debounce(_draw_logged, delay_ms=60)
+    redraw_settled = _debounce(_draw_logged, delay_ms=400)  # the size box: once the clicking stops
     panel = QWidget()
     row = QHBoxLayout(panel)
     row.addWidget(QLabel("size (px)"))
     size = QSpinBox()
+    size.setKeyboardTracking(False)  # a typed value on Enter or leaving the box
     size.setRange(4, 128)
     size.setValue(20)
-    size.valueChanged.connect(lambda _v: redraw())
+    size.valueChanged.connect(lambda _v: redraw_settled())
     row.addWidget(size)
     viewer.window.add_dock_widget(panel, name=_SPRITE, area="left")
     # a new frame's positions replace the points' data with its events blocked (update_frame): watched
@@ -2086,6 +2088,7 @@ class TimeControl(QWidget):
 
         controls = QHBoxLayout()
         self.fps_box = QDoubleSpinBox()
+        self.fps_box.setKeyboardTracking(False)  # a typed value on Enter or leaving the box
         self.fps_box.setRange(-60, 60)
         self.fps_box.setValue(10)
         self.fps_box.setSuffix(" fps")
@@ -2637,6 +2640,7 @@ class ConcentrationSettingsWidget(QWidget):
         self.grid.setCurrentText(grid)
         add_row("grid", self.grid, "The cells the particles' mass is binned on")
         self.res_km = CellKmBox()
+        self.res_km.setKeyboardTracking(False)  # a typed value on Enter or leaving the box
         self.res_km.setRange(0, 1000)
         self.res_km.setDecimals(2)
         self.res_km.setSuffix(" km")
@@ -2674,6 +2678,7 @@ class ConcentrationSettingsWidget(QWidget):
         depth_row = QHBoxLayout()
         depth_row.setContentsMargins(0, 0, 0, 0)
         for k, box in enumerate((self.top, self.bottom)):
+            box.setKeyboardTracking(False)  # a typed value on Enter or leaving the box
             box.setRange(0, 11000)
             box.setDecimals(0)
             box.setSuffix(" m")
@@ -3020,6 +3025,7 @@ class CellRankingWidget(QWidget):
         row = QHBoxLayout()
         row.addWidget(QLabel("Particles listed"))
         self.top_n = QSpinBox()
+        self.top_n.setKeyboardTracking(False)  # a typed value on Enter or leaving the box
         self.top_n.setRange(0, 1_000_000)
         self.top_n.setSpecialValueText("all")  # shown for 0
         self.top_n.setValue(CELL_RANK_TOP_N)
@@ -4246,8 +4252,10 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
             log(f"shift-click: showing the ranking failed:\n{traceback.format_exc()}")
 
     _rank_poll_timer.timeout.connect(_apply_rank_result_logged)
-    cell_ranking_widget.top_n.valueChanged.connect(
-        lambda _n: _last_rank[0] is not None and _last_rank[0][0] is not None and _show_ranking(_last_rank[0]))
+    _reshow_ranking = _debounce(  # once the clicking stops
+        lambda: _last_rank[0] is not None and _last_rank[0][0] is not None and _show_ranking(_last_rank[0]),
+        delay_ms=400)
+    cell_ranking_widget.top_n.valueChanged.connect(lambda _n: _reshow_ranking())
     _rank_poll_timer.start(80)  # fast enough to feel immediate, cheap enough to not matter when idle
 
     def _callback(_active_layer, event):
@@ -5410,20 +5418,14 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     panel = QWidget()
     row_layout = QHBoxLayout(panel)
     row_layout.addWidget(QLabel("vertical exaggeration"))
-    box = QDoubleSpinBox()
-    box.setRange(1, 100_000)
-    box.setDecimals(0)
-    box.setStepType(QDoubleSpinBox.AdaptiveDecimalStepType)
-    box.setValue(exag)
-    box.setToolTip("Depth drawn this many times deeper than the horizontal scale")
-    row_layout.addWidget(box)
-
     def _scale(value):
         for layer in layers:
             if layer is paths3d:  # at depth 0 anyway; stretched, napari's upright half of each line hangs down
                 continue
             layer.scale = (value * (relief_factor if layer.name == "land relief" else 1), 1, 1)
-    box.valueChanged.connect(_scale)
+    # applied once the clicking stops, a typed value on Enter or leaving the field
+    row_layout.insertWidget(1, _StepBox(exag, step="log", fast=None, lo=1, hi=100_000, on_change=_scale,
+                                        tooltip="Depth drawn this many times deeper than the horizontal scale"))
     _scale(exag)
     # particles fade to deep blue down to the depth most of them stay above (95th percentile)
     z_all = np.asarray(frames.extra["z"])
