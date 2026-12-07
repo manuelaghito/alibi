@@ -141,6 +141,49 @@ def to_display_xy(lon, lat, projection: Projection):
     return row, col
 
 
+class _DisplayCoord:
+    """frames.row_disp or col_disp of a large run, converted from lon/lat when indexed instead of
+    kept (8 bytes per particle and output time); row then col with the same index convert once"""
+
+    def __init__(self, frames, projection, axis, pending):
+        self.frames, self.projection, self.axis, self.pending = frames, projection, axis, pending
+        self.shape = frames.lon.shape
+
+    @classmethod
+    def pair(cls, frames, projection):
+        pending = {}
+        return cls(frames, projection, 0, pending), cls(frames, projection, 1, pending)
+
+    @staticmethod
+    def _same(a, b):
+        if isinstance(a, tuple) and isinstance(b, tuple):
+            return len(a) == len(b) and all(_DisplayCoord._same(x, y) for x, y in zip(a, b))
+        if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+            return a is b
+        return type(a) is type(b) and a == b
+
+    def __getitem__(self, key):
+        got = self.pending.pop(self.axis, None)
+        if got is not None and self._same(got[0], key):
+            return got[1]
+        both = to_display_xy(self.frames.lon[key], self.frames.lat[key], self.projection)
+        self.pending[1 - self.axis] = (key, both[1 - self.axis])
+        return both[self.axis]
+
+
+def _display_extent(row, col, block):
+    """(row min, row max, col min, col max) of the finite positions, in blocks of rows; None if none"""
+    lo_r = lo_c = np.inf
+    hi_r = hi_c = -np.inf
+    for i in range(0, row.shape[0], block):
+        r, c = row[i:i + block], col[i:i + block]
+        ok = np.isfinite(r) & np.isfinite(c)
+        if ok.any():
+            lo_r, hi_r = min(lo_r, float(r[ok].min())), max(hi_r, float(r[ok].max()))
+            lo_c, hi_c = min(lo_c, float(c[ok].min())), max(hi_c, float(c[ok].max()))
+    return None if lo_r == np.inf else (lo_r, hi_r, lo_c, hi_c)
+
+
 def from_display_xy(row, col, projection: Projection):
     """Reverse: napari display (row, col) -> geographic (lon, lat)
     degrees. Inverse of to_display_xy -- used by the one reverse-
@@ -3181,10 +3224,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         cached = state["color_by_range_cache"].get(var)
         if cached is not None:
             return cached
-        arr = frames.extra[var]
-        if arr.ndim == 2 and arr.strides[1] == 0:  # one value per particle, broadcast over time
-            arr = arr[:, 0]
-        vmin, vmax = float(np.nanmin(arr)), float(np.nanmax(arr))
+        vmin, vmax = frames.value_range(var)
         if vmin == vmax:  # degenerate range (e.g. a constant variable) -- avoid a zero-width norm
             vmax = vmin + 1.0
         state["color_by_range_cache"][var] = (vmin, vmax)
@@ -3982,8 +4022,18 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         materialized now, before _face_colors/_color_by_range can read
         frame[var]/frames.extra[var]. One-time cost, cached after.
         """
+        previous = state["color_by"]
+        # a large run: the variable Color by loaded itself is let go again, one too large is read
+        # from the file at each frame
+        if previous is not None and previous == state.get("color_by_loaded") and previous != var \
+                and previous not in {"z", "mass", "specie", *(v for v, _, _ in state["filter"] or [])}:
+            frames.extra.pop(previous, None)
+        if previous is not None and previous != var and previous not in ("z", "mass", "specie"):
+            frames.release(previous)
+        frames.streamed = None
         if var is not None:
-            frames.ensure_loaded(var)
+            state["color_by_loaded"] = None if var in frames.extra else var
+            frames.load_or_stream(var)
         state["color_by"] = var
         state["color_by_log"] = log_scale
         state["color_by_colormap"] = colormap
@@ -5350,8 +5400,8 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
         log(f"3D: no land relief ({err})")
     if extent_m is None or not deep_m:
-        finite = np.isfinite(frames.row_disp)
-        extent_m = max(np.ptp(frames.row_disp[finite]), np.ptp(frames.col_disp[finite])) * m_per_unit
+        r0, r1, c0, c1 = frames.disp_extent
+        extent_m = max(r1 - r0, c1 - c0) * m_per_unit
         deep_m = max(float(np.nanmax(-np.asarray(frames.extra["z"]))), 1.0)
     exag = args.three_d or float(np.clip(round(0.05 * extent_m / deep_m), 1, 100))  # shallow runs: not 10000s
     log(f"3D: vertical exaggeration {exag:g} (extent {extent_m / 1000:.0f} km, deep {deep_m:.0f} m)")
@@ -5882,8 +5932,6 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
                filtered and (id(row_mask), str(var_filter)))
         if state["conc_cache"] is not None and state["conc_cache"][0] == key:
             return state["conc_cache"][1]
-        frames.ensure_loaded("mass")
-        has_specie = frames.ensure_loaded("specie")
         all_rows = np.arange(frames.lon.shape[0])
         rows = all_rows[row_mask] if filtered and row_mask is not None else all_rows
         mass = np.zeros((len(z_edges) - 1, len(x_edges) - 1))
@@ -5893,12 +5941,13 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             if not len(idx):
                 continue
             r = rows_t[idx]
-            w = np.nan_to_num(np.asarray(frames.extra["mass"][r, t], dtype=float))
-            depth = -np.nan_to_num(np.asarray(frames.extra["z"][r, t], dtype=float)) if "z" in frames.extra \
-                else np.zeros(len(r))
+            # the output time from the file when the run is too large to load all (each ~4 bytes per
+            # particle and output time)
+            w = np.nan_to_num(np.asarray(frames.values_at("mass", t, r), dtype=float))
+            depth = -np.nan_to_num(np.asarray(frames.values_at("z", t, r), dtype=float))
             water = np.ones(len(r), dtype=bool)
-            if has_specie and len(is_sediment):
-                sp = np.clip(np.nan_to_num(frames.extra["specie"][r, t]), 0, len(is_sediment) - 1).astype(int)
+            if len(is_sediment):
+                sp = np.clip(np.nan_to_num(frames.values_at("specie", t, r)), 0, len(is_sediment) - 1).astype(int)
                 water = ~is_sediment[sp]
             h, _, _ = np.histogram2d(np.clip(depth[water], 0, z_edges[-1] - 1e-3), along[water],
                                      bins=(z_edges, x_edges), weights=w[water])
@@ -5971,16 +6020,14 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             idx_all, along_all = _in_band(np.arange(frames.lon.shape[0]), t_index)
             others = ~np.isin(idx_all, rows)
             if others.any():
-                z_o = (np.asarray(frames.extra["z"][idx_all[others], t_index], dtype=float) if "z" in frames.extra
-                       else np.zeros(int(others.sum())))
+                z_o = np.asarray(frames.values_at("z", t_index, idx_all[others]), dtype=float)
                 ax.scatter(along_all[others] / 1000, -np.nan_to_num(z_o), s=6, c="0.75", edgecolors="none",
                            zorder=3)
                 n_shown += int(others.sum())
         if show in ("particles", "both") and len(rows):
             idx, along = _in_band(rows, t_index)
             if len(idx):
-                z = (np.asarray(frames.extra["z"][rows[idx], t_index], dtype=float) if "z" in frames.extra
-                     else np.zeros(len(idx)))
+                z = np.asarray(frames.values_at("z", t_index, rows[idx]), dtype=float)
                 colors = np.asarray(points_layer.face_color)
                 if len(colors) == len(rows):
                     colors = colors[idx].copy()
@@ -6029,7 +6076,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             line_layer.remove_selected()
             return  # its own data event comes back here
         try:
-            frames.ensure_loaded("z")
+            frames.load_if_fits("z")
             state["geom"] = _geometry()
             if state["new"] and state["geom"] is not None:  # a new transect: a band 5 % of its length wide
                 state["new"] = False
@@ -6212,6 +6259,12 @@ def main():
         n_vars = 2 if args.conc_period == "particles" else 5
         viewer_io.check_load_memory(n_vars * 4 * ds.sizes["trajectory"] * ds.sizes["time"],
                                     **_load_steps(ds, args.every))
+        # with depth (transect, 3D) and the map positions when they are kept
+        hint = viewer_io.load_memory_hint((n_vars + 3) * 4 * ds.sizes["trajectory"] * ds.sizes["time"],
+                                          **_load_steps(ds, args.every))
+        if hint:
+            log(hint)
+            print(hint, flush=True)
     viewer_io.validate_stitched_or_raise(ds)
     # the run's own Norkyst source: its local his files when reachable, else its THREDDS reader
     _his_dir = viewer_io.norkyst_his_dir_from_readers(ds)
@@ -6356,7 +6409,28 @@ def main():
         projection = Projection(f"+proj=laea +lat_0={lat_c:.1f} +lon_0={lon_c:.1f} +datum=WGS84 +units=m +no_defs")
         log(f"Display projection: auto, equal-area centred on {lat_c:.1f}N {lon_c:.1f}E (scale={projection.scale})")
     log(f"Pre-transforming particle positions for display (projection={projection.name})...")
-    frames.row_disp, frames.col_disp = to_display_xy(frames.lon, frames.lat, projection)
+    # kept when they take at most a quarter of the free memory, else converted when shown (~4 ms per
+    # 35000 particles); frames.disp_extent: (row min, row max, col min, col max) over the whole run
+    free = viewer_io.memory_available_bytes()
+    keep_disp = not free or 8 * frames.lon.size <= 0.25 * free
+    block = max(1, 20_000_000 // frames.lon.shape[1])
+    if keep_disp:
+        # in blocks of particles into float32 (a few mm off): all at once, pyproj's float64 copies
+        # took ~40 bytes per particle and time step, and a large run was killed for memory
+        frames.row_disp = np.empty(frames.lon.shape, dtype=np.float32)
+        frames.col_disp = np.empty(frames.lon.shape, dtype=np.float32)
+        for i in range(0, frames.lon.shape[0], block):
+            frames.row_disp[i:i + block], frames.col_disp[i:i + block] = to_display_xy(
+                frames.lon[i:i + block], frames.lat[i:i + block], projection)
+        frames.disp_extent = _display_extent(frames.row_disp, frames.col_disp, block)
+    else:
+        frames.row_disp, frames.col_disp = _DisplayCoord.pair(frames, projection)
+        # the extent from a sample of the output times, the last one included (the widest spread)
+        n_time = frames.lon.shape[1]
+        sample = np.unique(np.r_[np.arange(0, n_time, max(1, frames.lon.size // 5_000_000)), n_time - 1])
+        frames.disp_extent = _display_extent(*to_display_xy(frames.lon[:, sample], frames.lat[:, sample],
+                                                            projection), block)
+        log(f"Map positions converted when shown, not kept ({8 * frames.lon.size / 1e9:.1f} GB saved)")
     time_labels = [str(t)[:16] for t in ds["time"].values]
 
     # Warm rank_particles_for_cell's lifetime-bbox cache (see its own
@@ -8284,16 +8358,15 @@ def main():
         cam = _camera(viewer)
         if started_view and (tuple(np.round(cam.center[-2:], 6)), round(float(cam.zoom), 9)) != started_view[0]:
             return
-        finite = np.isfinite(frames.row_disp) & np.isfinite(frames.col_disp)
-        if not finite.any():
+        if frames.disp_extent is None:
             return
-        r, c = frames.row_disp[finite], frames.col_disp[finite]
+        r_min, r_max, c_min, c_max = frames.disp_extent
         canvas = viewer.window._qt_viewer.canvas.native
         height, width = max(canvas.height(), 1), max(canvas.width(), 1)
-        extent_r, extent_c = max(np.ptp(r), 1e-6), max(np.ptp(c), 1e-6)
+        extent_r, extent_c = max(r_max - r_min, 1e-6), max(c_max - c_min, 1e-6)
         zoom = min(np.sqrt(height * width / (5.0 * extent_r * extent_c)),
                    0.9 * min(height / extent_r, width / extent_c))
-        cam.center = (0.5 * (r.min() + r.max()), 0.5 * (c.min() + c.max()))
+        cam.center = (0.5 * (r_min + r_max), 0.5 * (c_min + c_max))
         cam.zoom = float(zoom)
         started_view[:] = [(tuple(np.round(cam.center[-2:], 6)), round(float(cam.zoom), 9))]
     QTimer.singleShot(1200, _start_view)  # once the window is maximized and the panels are in place

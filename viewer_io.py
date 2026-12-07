@@ -189,8 +189,9 @@ def _continued_runs(dss) -> bool:
 
 
 def open_trajectory_dataset(path: Path, **kw) -> xr.Dataset:
-    """Open a concatenated*.nc trajectory file, with a clear error if it's not one."""
-    ds = xr.open_dataset(path, **kw)
+    """Open a concatenated*.nc trajectory file, with a clear error if it's not one. Not cached by
+    xarray: what is loaded is kept in PerFrameParticles, and a variable let go is then freed"""
+    ds = xr.open_dataset(path, **{"cache": False, **kw})
     missing = [v for v in ("lon", "lat", "time") if v not in ds.variables]
     if missing:
         raise SystemExit(
@@ -200,6 +201,20 @@ def open_trajectory_dataset(path: Path, **kw) -> xr.Dataset:
     if "trajectory" not in ds.dims or "time" not in ds.dims:
         raise SystemExit(f"{path}: expected dims (trajectory, time), got {dict(ds.sizes)}")
     return ds
+
+
+def load_memory_hint(n_bytes, *, step_hours, output_hours, every):
+    """None, or when loading n_bytes takes more than half the free memory (but fits) the --output-step
+    that would halve it or more"""
+    free = memory_available_bytes()
+    if not free or n_bytes <= 0.5 * free:
+        return None
+    steps = [s for s in (1, 2, 3, 6, 12, 24, 48) if s >= 2 * step_hours - 1e-9
+             and abs(s / output_hours - round(s / output_hours)) < 1e-6]
+    hint = (f"--output-step {steps[0]:g} would take {n_bytes * step_hours / steps[0] / 1e9:.1f} GB" if steps
+            else "a shorter --start/--end window would take less")
+    return (f"Loading the particles takes about {n_bytes / 1e9:.1f} GB of the {free / 1e9:.1f} GB free memory: "
+            f"{hint} (--every {2 * every} too, with half the particles)")
 
 
 def load_memory_advice(n_bytes, *, step_hours, output_hours, every, what="the particles"):
@@ -592,6 +607,10 @@ class PerFrameParticles:
         self.extra = {var: self._values(var) for var in eager}
         self.n_time = self.lon.shape[1]
         self.row_mask = row_mask
+        self.streamed = None  # load_or_stream's variable read from the file at each frame
+        self._blocks = {}  # var: (t0, t1, values) of _at_time
+        self._ahead = {}  # var: (t0, t1, thread, {"values"}) the next block, read in the background
+        self._last_t = {}  # var: the output time _at_time gave last (playing forwards or backwards)
 
     def ensure_loaded(self, var: str) -> bool:
         """Materialize `var` into self.extra now, if it's an available
@@ -604,6 +623,102 @@ class PerFrameParticles:
             self.extra[var] = self._values(var)
             return True
         return False
+
+    def load_or_stream(self, var: str) -> bool:
+        """load_if_fits, else frame() reads var from the file at each output time (stream(None): no
+        more). Whether var is available"""
+        if var not in self._available:
+            return False
+        if not self.load_if_fits(var):
+            self.streamed = var
+        return True
+
+    def value_range(self, var: str) -> tuple:
+        """(nanmin, nanmax) of var over every particle and time; from the file in blocks of rows when
+        it is not loaded"""
+        if var in self.extra:
+            blocks = [self.extra[var]]
+        else:
+            step = max(1, 20_000_000 // self.lon.shape[1])
+            blocks = (self._values(var, rows=slice(i, i + step)) for i in range(0, self.lon.shape[0], step))
+        lo, hi = np.inf, -np.inf
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN blocks
+            for arr in blocks:
+                if arr.ndim == 2 and arr.strides[1] == 0:  # one value per particle, broadcast over time
+                    arr = arr[:, 0]
+                lo, hi = np.nanmin([lo, np.nanmin(arr)]), np.nanmax([hi, np.nanmax(arr)])
+        return float(lo), float(hi)
+
+    def load_if_fits(self, var: str) -> bool:
+        """ensure_loaded, only when var for every particle and time fits in 40 % of the free memory (room
+        left for the rest of the viewer)"""
+        if var in self.extra:
+            return True
+        free = memory_available_bytes()
+        if free and 4 * self.lon.size > 0.4 * free:
+            return False
+        return self.ensure_loaded(var)
+
+    def values_at(self, var: str, t: int, rows) -> np.ndarray:
+        """var at output time t for rows: from memory (loaded first when it fits), else that output time
+        read from the file (a large run, where var for every particle and time does not fit)"""
+        if self.load_if_fits(var):
+            return np.asarray(self.extra[var][rows, t])
+        return self._at_time(var, t)[rows]
+
+    def _at_time(self, var: str, t: int) -> np.ndarray:
+        """var at output time t for every particle, read from the file a block of output times at a
+        time and kept: the file's own time chunk (in a chunked, compressed file one output time costs
+        as much as its whole chunk: 0.5-1 s on a 345600-particle run, then ~6 ms from the block)"""
+        block = self._blocks.get(var)
+        if block is None or not block[0] <= t < block[1]:
+            t0, t1 = self._block_range(t)
+            values = None
+            ahead = self._ahead.pop(var, None)
+            if ahead is not None and ahead[0] == t0:  # read in the background: waits for the rest
+                ahead[2].join()
+                values = ahead[3].get("values")
+            if values is None:
+                values = np.asarray(self._values(var, slice(t0, t1)))
+            self._blocks[var] = block = (t0, t1, values)
+        self._read_ahead(var, block, t)
+        return block[2][:, t - block[0]]
+
+    def _block_range(self, t: int) -> tuple:
+        """(t0, t1) of the block of output times holding t: the file's time chunk, at most ~0.5 GB"""
+        chunks = self._ds["lon"].encoding.get("chunksizes")
+        step = int(chunks[self._ds["lon"].dims.index("time")]) if chunks else 64
+        step = max(1, min(step, 500_000_000 // (4 * self.lon.shape[0])))
+        t0 = t // step * step
+        return t0, min(t0 + step, self.n_time)
+
+    def _read_ahead(self, var: str, block: tuple, t: int):
+        """the next block of var (the previous one when playing backwards) read on a thread, so playback
+        does not stop at the block's end"""
+        backwards = t < self._last_t.get(var, t)
+        self._last_t[var] = t
+        if backwards and block[0] == 0 or not backwards and block[1] >= self.n_time:
+            return
+        t0, t1 = self._block_range(block[0] - 1 if backwards else block[1])
+        if var in self._ahead and self._ahead[var][0] == t0:
+            return
+        box = {}
+
+        def read():
+            try:
+                box["values"] = np.asarray(self._values(var, slice(t0, t1)))
+            except Exception as err:  # read again when needed, in the main thread
+                box["error"] = err
+
+        thread = threading.Thread(target=read, daemon=True)
+        self._ahead[var] = (t0, t1, thread, box)
+        thread.start()
+
+    def release(self, var: str):
+        """var's blocks of _at_time let go (memory)"""
+        self._blocks.pop(var, None)
+        self._ahead.pop(var, None)
 
     def row_values(self, var: str, rows) -> np.ndarray:
         """var for some rows only (sorted), from memory if loaded, else from the file: the shift-click
@@ -624,23 +739,31 @@ class PerFrameParticles:
             return ds[var].values
         return np.where(np.isfinite(self.lon[rows]), np.float32(0), np.float32(np.nan))
 
-    def _values(self, var: str) -> np.ndarray:
+    def _values(self, var: str, t: int = None, rows: slice = slice(None)) -> np.ndarray:
         """ds[var], or for a file without it: mass = particle_weight, specie
-        and z = 0 (NaN where the particle is not active)"""
+        and z = 0 (NaN where the particle is not active); with t (an index or a slice) at those output
+        times only, with rows for those rows only"""
+        ds = self._ds.isel(trajectory=rows) if rows != slice(None) else self._ds
+        ds, lon = (ds, self.lon[rows]) if t is None else (ds.isel(time=t), self.lon[rows, t])
+        weights = None if self.weights is None else self.weights[rows]
+        one_time = t is not None and not isinstance(t, slice)
         if var == "mass":
             weight_var, factor, _ = particle_weight(self._ds)
             if weight_var is not None:
-                values = self._ds[weight_var].values
+                values = ds[weight_var].values
                 values = values if factor == 1.0 else values * factor
             else:
-                values = np.where(np.isfinite(self.lon), np.float32(factor), np.float32(np.nan))
-            return values if self.weights is None else values * self.weights[:, None]
-        if var in self._ds.variables and self._ds[var].dims == ("trajectory",):
+                values = np.where(np.isfinite(lon), np.float32(factor), np.float32(np.nan))
+            if weights is None:
+                return values
+            return values * (weights if one_time else weights[:, None])
+        if var in ds.variables and ds[var].dims == ("trajectory",):
             # one value per particle: a read-only (trajectory, time) view, no copy
-            return np.broadcast_to(self._ds[var].values.astype(np.float32)[:, None], self.lon.shape)
-        if var in self._ds.variables:
-            return self._ds[var].values
-        return np.where(np.isfinite(self.lon), np.float32(0), np.float32(np.nan))
+            values = ds[var].values.astype(np.float32)
+            return values if one_time else np.broadcast_to(values[:, None], lon.shape)
+        if var in ds.variables:
+            return ds[var].values
+        return np.where(np.isfinite(lon), np.float32(0), np.float32(np.nan))
 
     def frame(self, t_index: int) -> dict:
         """rows (global trajectory index) + lat/lon/extras for particles active at t_index."""
@@ -661,10 +784,12 @@ class PerFrameParticles:
         # per-frame caller never needs to re-run the (comparatively
         # expensive, for a projected CRS) forward transform itself.
         if hasattr(self, "row_disp"):
-            out["row_disp"] = self.row_disp[:, t_index][finite]
-            out["col_disp"] = self.col_disp[:, t_index][finite]
+            out["row_disp"] = self.row_disp[rows, t_index]
+            out["col_disp"] = self.col_disp[rows, t_index]
         for var, arr in self.extra.items():
             out[var] = arr[rows, t_index]
+        if self.streamed is not None and self.streamed not in self.extra:
+            out[self.streamed] = self._at_time(self.streamed, t_index)[rows]
         return out
 
 
