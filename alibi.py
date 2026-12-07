@@ -5296,6 +5296,8 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         lon, lat, depth, faces, coarse_index, land_faces = viewer_io.build_seafloor_surface(
             land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, with_index=True, with_land_faces=True)
         sea_grid = (lon, lat, depth, faces, land_faces)
+        # drawn with the cells' corners: the seafloor meets the land squares (no cones under small islands)
+        lon, lat, depth, faces, coarse_index = viewer_io.seafloor_coast_mesh(lon, lat, depth, coarse_index)
         row, col = to_display_xy(lon, lat, projection)
         sea_blues = NapariColormap([[0.75, 0.88, 0.97, 1.0], [0.03, 0.15, 0.40, 1.0]], name="sea depth")
         extent_m = max(np.ptp(row), np.ptp(col)) * m_per_unit
@@ -5398,8 +5400,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         v_lon, v_lat = from_display_xy(rr.ravel(), cc.ravel(), projection)
         bounds = (float(np.min(v_lat)), float(np.max(v_lat)), float(np.min(v_lon)), float(np.max(v_lon)))
         try:
-            d_lon, d_lat, d_depth, d_faces, (d_step, d_i, d_j) = viewer_io.build_seafloor_surface(
-                bounds, max_vertices=2_000_000, with_index=True)
+            # at most ~2 M points with the corners, as before them
+            d_lon, d_lat, d_depth, _faces, d_index = viewer_io.build_seafloor_surface(
+                bounds, max_vertices=1_000_000, with_index=True)
+            d_lon, d_lat, d_depth, d_faces, (d_step, d_i, d_j) = viewer_io.seafloor_coast_mesh(
+                d_lon, d_lat, d_depth, d_index)
         except (Exception, SystemExit) as err:
             log(f"3D: no seafloor detail here ({err})")
             return

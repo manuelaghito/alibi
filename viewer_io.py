@@ -1617,6 +1617,35 @@ def build_seafloor_surface(bounds: tuple = None, *, margin_deg: float = 0.0, max
     return out
 
 
+def seafloor_coast_mesh(lon, lat, depth, index) -> tuple:
+    """build_seafloor_surface's mesh (with_index's index) with each cell's corners too, where the land
+    squares have theirs (the mean of 4 points, as _quad_mesh_geometry): at depth 0 when a cell around is
+    land, else the mean of the 4. Each cell is 4 triangles from its centre to its corners, so the
+    seafloor meets the land squares along their edges: an island of a cell or two is no longer a cone,
+    a channel a cell wide keeps its depth in the middle. The inner cells only, as the land mesh.
+    Returns (lon, lat, depth, faces, (step, i, j)) as build_seafloor_surface, i/j of a corner halfway"""
+    step, i, j = index
+    ny = len(np.unique(i))
+    shape = (ny, np.size(i) // ny)
+    lon, lat, depth, i, j = (np.asarray(a).reshape(shape) for a in (lon, lat, depth, i, j))
+
+    def corner(a):
+        return 0.25 * (a[:-1, :-1] + a[1:, :-1] + a[:-1, 1:] + a[1:, 1:])
+
+    land = depth == 0
+    c_land = land[:-1, :-1] | land[1:, :-1] | land[:-1, 1:] | land[1:, 1:]
+    c_depth = np.where(c_land, 0.0, corner(depth.astype(np.float64))).astype(np.float32)
+    c_idx = depth.size + np.arange(c_land.size).reshape(c_land.shape)
+    centre = np.arange(depth.size).reshape(shape)[1:-1, 1:-1]
+    ring = [c_idx[:-1, :-1], c_idx[:-1, 1:], c_idx[1:, 1:], c_idx[1:, :-1]]  # around each inner cell
+    faces = np.concatenate([np.column_stack([centre.ravel(), ring[k].ravel(), ring[(k + 1) % 4].ravel()])
+                            for k in range(4)]).astype(np.int32)
+    return (np.concatenate([lon.ravel(), corner(lon).ravel()]), np.concatenate([lat.ravel(), corner(lat).ravel()]),
+            np.concatenate([depth.ravel().astype(np.float32), c_depth.ravel()]), faces,
+            (step, np.concatenate([i.ravel(), corner(i.astype(float)).ravel()]),
+             np.concatenate([j.ravel(), corner(j.astype(float)).ravel()])))
+
+
 # Same URL skip_readers.py's _topaz_reader uses for "topaz5". model_depth
 # (standard_name sea_floor_depth_below_sea_level) is TOPAZ's own bathymetry
 # field -- land = model_depth <= 0, the exact derivation
