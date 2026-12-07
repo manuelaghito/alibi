@@ -5437,7 +5437,9 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     detail_btn = QPushButton("seafloor detail")
     detail_btn.setToolTip("Rebuild the seafloor in view at Norkyst's full resolution (800 m); "
                           "click again after moving to another area")
-    detail_btn.setEnabled(sea_grid is not None)
+    detail_btn.setEnabled(sea_grid is not None and coarse_index[0] > 1)
+    if sea_grid is not None and coarse_index[0] == 1:
+        detail_btn.setToolTip("The seafloor is already at Norkyst's full resolution (800 m)")
     detail_btn.clicked.connect(lambda: _seafloor_detail())
     row_layout.addWidget(detail_btn)
 
@@ -5517,6 +5519,16 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             layer.visible = False
             hidden_vectors.append(layer)
     viewer.layers.events.inserted.connect(_vectors_added)
+
+    def _vectors_off_first(event=None):
+        """before napari's own switch: its first 3D draw failed on them ("Last dimension should be 3 not 4")"""
+        if viewer.dims.ndisplay != 3:
+            return
+        for layer in viewer.layers:
+            if layer.visible and isinstance(layer, napari.layers.Vectors) and layer not in layers:
+                layer.visible = False
+                hidden_vectors.append(layer)
+    viewer.dims.events.ndisplay.connect(_vectors_off_first, position="first")
     topaz_shown = [True]  # the TOPAZ land layer's visibility in 2D
     land_colormaps = {}  # the land layers' 2D colormaps while in 3D
 
@@ -5555,10 +5567,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                         layer.visible = True
                 hidden_conc.clear()
             if on:
-                hidden_vectors[:] = [layer for layer in viewer.layers if layer.visible
-                                     and isinstance(layer, napari.layers.Vectors) and layer not in layers]
-                for layer in hidden_vectors:
+                late = [layer for layer in viewer.layers if layer.visible
+                        and isinstance(layer, napari.layers.Vectors) and layer not in layers]
+                for layer in late:
                     layer.visible = False
+                hidden_vectors.extend(late)
             else:
                 for layer in hidden_vectors:
                     if layer in viewer.layers:
@@ -5681,6 +5694,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     viewer.dims.events.connect(_on_ndisplay)
     # colours changed without a frame change (Color by, selection)
     points_layer.events.face_color.connect(lambda event=None: update(get_current_t_index()))
+    _vectors_off_first()  # built during the first switch to 3D, before napari draws it
     _on_ndisplay()  # built after the switch to 3D: show it now
 
     def set_paths(segments, width=None):
