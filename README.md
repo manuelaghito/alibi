@@ -105,6 +105,16 @@ A large run, loaded lighter: one month, one output every 6 h, 1 particle in 10:
 python alibi.py run.nc --start 2023-06-01 --end 2023-06-30 --output-step 6 --every 10
 ```
 
+When loading would take more than half the free memory, alibi asks at start-up, in the terminal: go on as
+it is, load fewer output times, fewer particles or both (with the memory each takes), only as few less as
+fits the positions (depth and the map positions are then read or converted when shown, slower), or exit
+(Up/Down and Enter, or the number). It prints the options chosen, for the next time.
+
+A large run (over 1 GB of positions) whose particles fill less than half of its (particle, output time)
+slots, e.g. a long run with continuous release, is kept compact: only each particle's own span of output
+times, from its release to its end. A 549-day run with 1.1 M particles every 2 h then takes 7 GB of
+positions instead of 57.
+
 `python alibi.py --help` lists every option. The main ones:
 
 **Loading**

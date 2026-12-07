@@ -1090,6 +1090,46 @@ def _setup_crash_logging(log_path: Path, argv: list) -> None:
         log(f"sys_info() failed: {e!r}")
 
 
+def _choose_in_terminal(title, options, default=0):
+    """The index of one of options, picked in the terminal with Up/Down and Enter, or its number; Esc or q:
+    the last (exit). None without a terminal."""
+    import termios
+    import tty
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return None
+    fd, current = sys.stdin.fileno(), default
+    print(title + "  (Up/Down and Enter, or the number)", flush=True)
+
+    def draw(first=False):
+        if not first:
+            sys.stdout.write(f"\x1b[{len(options)}A")
+        for k, option in enumerate(options):
+            mark = "\x1b[7m>" if k == current else " "
+            sys.stdout.write(f"\x1b[2K {mark} {k + 1}. {option}\x1b[0m\n")
+        sys.stdout.flush()
+    saved = termios.tcgetattr(fd)
+    try:
+        tty.setcbreak(fd)
+        draw(first=True)
+        while True:
+            key = os.read(fd, 8).decode(errors="ignore")
+            if key in ("\x1b[A", "\x1bOA"):
+                current = (current - 1) % len(options)
+            elif key in ("\x1b[B", "\x1bOB"):
+                current = (current + 1) % len(options)
+            elif key in ("\r", "\n"):
+                return current
+            elif key in ("\x1b", "q", "Q"):
+                return len(options) - 1
+            elif key.isdigit() and 1 <= int(key) <= len(options):
+                current = int(key) - 1
+                draw()
+                return current
+            draw()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
 def _load_steps(ds, every):
     """step_hours/output_hours/every for viewer_io.load_memory_advice"""
     times = ds["time"].values
@@ -4124,7 +4164,8 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                     set_colorbar_marker=lambda water_value, sediment_value: None,
                     edge_crop_cells=0, top_n=CELL_RANK_TOP_N,
                     conc_water_layer=None, conc_sediment_layer=None, is_sediment_specie=None,
-                    fetch_velocity_timeseries_async=lambda ts, token: None, rank_window="all"):
+                    fetch_velocity_timeseries_async=lambda ts, token: None, rank_window="all",
+                    get_filtered_conc=lambda: None):
     """napari click handler for a Points layer: resolve the clicked LOCAL index
     (into the currently-displayed frame's .data, which changes every frame)
     back to the global trajectory row via get_current_rows(), then look up
@@ -4385,17 +4426,25 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                 # later-added-draws-in-front convention used throughout
                 # this file (e.g. start_layer over points_layer). Defaults
                 # to water-phase if neither is currently visible.
-                if conc_sediment_layer is not None and conc_sediment_layer.visible:
+                # a map of only the filtered particles, when shown: its layers, values and the same filter
+                filtered_conc = get_filtered_conc()
+                water_layer, sediment_layer, cell_value = (
+                    (filtered_conc.layers["water"], filtered_conc.layers["sediment"], filtered_conc.get_cell_value)
+                    if filtered_conc is not None else (conc_water_layer, conc_sediment_layer, get_cell_value))
+                particle_filter = filtered_conc.shown_filter() if filtered_conc is not None else None
+                if particle_filter is not None:
+                    log("shift-click: only the particles of the filtered map")
+                if sediment_layer is not None and sediment_layer.visible:
                     want_sediment = True
-                elif conc_water_layer is not None and conc_water_layer.visible:
+                elif water_layer is not None and water_layer.visible:
                     want_sediment = False
                 else:
                     want_sediment = False
-                both_phases_visible = (conc_sediment_layer is not None and conc_sediment_layer.visible
-                                       and conc_water_layer is not None and conc_water_layer.visible)
+                both_phases_visible = (sediment_layer is not None and sediment_layer.visible
+                                       and water_layer is not None and water_layer.visible)
                 log(f"shift-click: ranking by {'sediment' if want_sediment else 'water'}-phase mass "
-                    f"(water visible={getattr(conc_water_layer, 'visible', None)}, "
-                    f"sediment visible={getattr(conc_sediment_layer, 'visible', None)})")
+                    f"(water visible={getattr(water_layer, 'visible', None)}, "
+                    f"sediment visible={getattr(sediment_layer, 'visible', None)})")
 
                 # Cursor set FIRST, before anything else in this branch --
                 # confirmed by a user that the previous ordering (cursor
@@ -4432,11 +4481,31 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                         def lazy(var):
                             return frames.extra[var] if var in frames.extra else (
                                 lambda rows: frames.row_values(var, rows))
+
+                        def filtered_mass():
+                            """mass, NaN where the map's particle filter leaves a particle out"""
+                            base = lazy("mass")
+                            if particle_filter is None:
+                                return base
+                            row_mask, var_filter = particle_filter
+
+                            def get(rows):
+                                m = np.array(base(rows) if callable(base) else base[rows, :], dtype=np.float32)
+                                keep = np.ones(m.shape, dtype=bool)
+                                if row_mask is not None:
+                                    keep &= row_mask[rows][:, None]
+                                for var, items, _text in var_filter or []:
+                                    values = frames.extra[var][rows, :] if var in frames.extra else \
+                                        frames.row_values(var, rows)
+                                    keep &= viewer_io.value_filter_mask(np.asarray(values), items)
+                                m[~keep] = np.nan
+                                return m
+                            return get
                         cell_index, geo = viewer_io.cell_index_for_position(
                             lon, lat, bounds=bounds, edge_crop_cells=edge_crop_cells
                         )
                         ranked = viewer_io.rank_particles_for_cell(
-                            frames.lon, frames.lat, lazy("mass"), frames.time,
+                            frames.lon, frames.lat, filtered_mass(), frames.time,
                             cell_index, t_start, t_end, bounds=bounds,
                             edge_crop_cells=edge_crop_cells, top_n=top_n,
                             specie=(lazy("specie") if is_sediment_specie is not None else None),
@@ -4452,7 +4521,7 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                             log(f"shift-click: no particles for the other phase, ranking by "
                                 f"{'sediment' if want_sediment else 'water'}-phase mass")
                             ranked = viewer_io.rank_particles_for_cell(
-                                frames.lon, frames.lat, lazy("mass"), frames.time,
+                                frames.lon, frames.lat, filtered_mass(), frames.time,
                                 cell_index, t_start, t_end, bounds=bounds,
                                 edge_crop_cells=edge_crop_cells, top_n=top_n,
                                 specie=lazy("specie"),
@@ -4465,7 +4534,7 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                             for var in inspector.active_vars:
                                 if var not in frames.extra and var not in ("lon", "lat"):
                                     _rank_extra[var] = (ranked_rows, frames.row_values(var, ranked_rows))
-                        water_value, sediment_value = get_cell_value(cell_index, t_index)
+                        water_value, sediment_value = cell_value(cell_index, t_index)
                     except Exception:
                         import traceback
                         log("shift-click: background ranking failed:\n" + traceback.format_exc())
@@ -5104,10 +5173,10 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                                                  "total_mass_stack", "sea_mask", "edge_cropped",
                                                  "period_centers", "t_edges"))
                 return {"out": out, "stats": _stack_stats(cached), "cache_path": path, "cached": True,
-                        "keep": _visited_cells(out[4])}
+                        "keep": _visited_cells(out[4]), "particle_filter": particle_filter}
             missing = [v for v in ("z", "mass", "specie") if v not in frames.extra]
             advice = viewer_io.load_memory_advice(
-                len(missing) * 4 * frames.lon.size, **_load_steps(ds, getattr(args, "every", 1)),
+                len(missing) * 4 * frames.n_slots, **_load_steps(ds, getattr(args, "every", 1)),
                 what=" and ".join(missing))
             if advice:
                 raise MemoryError(advice + " (restart the viewer with them)")
@@ -5141,7 +5210,8 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                 on_batch=(None if partial is None else lambda out, so_far, visited, ready: partial(
                     {"out": out, "stats": so_far, "keep": visited.copy(), "ready": ready.copy()})),
             )
-            return {"out": out, "stats": stats, "cache_path": path, "cached": False, "keep": _visited_cells(out[4])}
+            return {"out": out, "stats": stats, "cache_path": path, "cached": False, "keep": _visited_cells(out[4]),
+                    "particle_filter": particle_filter}
 
         def apply(result, settings, t_index):
             """Swap in compute()'s result (GUI thread); a result with "ready" is a partial one:
@@ -5160,6 +5230,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             _install(water, sediment, total, centers, edges, result["stats"], keep=result.get("keep"))
             st["ready"] = result.get("ready")
             st["settings"] = settings
+            st["particle_filter"] = result.get("particle_filter")
             _set_limits()
             st["mode"] = settings["mode"]
             if st["ready"] is not None:
@@ -5283,6 +5354,9 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
         def set_cell_highlight(cell_index):
             highlight[0](cell_index)
 
+        update_concentration.get_cell_value = get_cell_value
+        update_concentration.shown_filter = lambda: st.get("particle_filter")  # (row_mask, var_filter) or None
+        update_concentration.shown_settings = lambda: st.get("settings")  # None until a map is made
         return (update_concentration, get_time_window, set_cell_highlight, layers["water"],
                 layers["sediment"], get_cell_value, layers["total"],
                 layers["total_sea"], layers["total_land"])
@@ -5378,10 +5452,10 @@ DEPTH_TINT_RGB = np.array([0.03, 0.15, 0.40])  # deep blue: particles and trajec
 
 
 def depth_tint_depth(z) -> float:
-    """the depth (m, positive) most particles stay above (95th percentile, from about 50 output times):
+    """the depth (m, positive) most particles stay above (95th percentile, from about 5 million values):
     fully tinted from there"""
-    z = np.asarray(z)
-    sample = z[:, ::max(1, z.shape[1] // 50)]
+    values = viewer_io.flat_values(z)
+    sample = values[::max(1, values.size // 5_000_000)]
     return max(float(np.nanpercentile(-sample, 95)), 1.0) if np.isfinite(sample).any() else 1.0
 
 
@@ -5413,8 +5487,10 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     m_per_unit = 1 / COORD_SCALE_METERS if projection.transformer is not None else 111_000 / COORD_SCALE_LATLON
     frames.ensure_loaded("z")
     layers = []
+    # drawn in front of the seafloor and land: in narrow fjords the drawn seafloor (depth 0 at the coast's
+    # corners) is shallower than the model's, and covered particles there
     points3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
-                                    face_color="yellow", border_width=0)
+                                    face_color="yellow", border_width=0, blending="translucent_no_depth")
     layers.append(points3d)
     # the map's trajectories (a Vectors layer, which napari fails to draw in 3D) and selected paths, at the
     # particles' depth: set_paths, set_tracks
@@ -5516,7 +5592,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     if extent_m is None or not deep_m:
         r0, r1, c0, c1 = frames.disp_extent
         extent_m = max(r1 - r0, c1 - c0) * m_per_unit
-        deep_m = max(float(np.nanmax(-np.asarray(frames.extra["z"]))), 1.0)
+        deep_m = max(float(np.nanmax(-viewer_io.flat_values(frames.extra["z"]))), 1.0)
     exag = args.three_d or float(np.clip(round(0.05 * extent_m / deep_m), 1, 50))  # shallow runs: not 10000s
     log(f"3D: vertical exaggeration {exag:g} (extent {extent_m / 1000:.0f} km, deep {deep_m:.0f} m)")
 
@@ -5614,6 +5690,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                                                     shading="smooth", scale=seafloor.scale)
             layers.append(detail_layer[0])
             viewer.add_layer(detail_layer[0])
+            _points_on_top()
         else:
             detail_layer[0].data = detail
         log(f"3D: seafloor detail at {800 * d_step} m: {len(d_lon)} points, "
@@ -5677,6 +5754,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         # after napari has finished its own switch
         QTimer.singleShot(0, lambda: _switch(on))
 
+    def _points_on_top():
+        """particles 3D drawn last: without the depth test (see points3d), after the seafloor and land"""
+        if points3d in viewer.layers and viewer.layers.index(points3d) != len(viewer.layers) - 1:
+            viewer.layers.move(viewer.layers.index(points3d), len(viewer.layers))
+
     def _switch(on):
         if on != (viewer.dims.ndisplay == 3):
             return  # switched again meanwhile; that switch's own call does it
@@ -5690,6 +5772,8 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                     if layer is points3d:
                         fixed_pixel_size(points3d)
             points_layer.visible = not on
+            if on:
+                _points_on_top()
             # concentration maps lie in the surface plane, over the particles below: off in 3D,
             # back in 2D the ones that were shown
             if on:
@@ -6150,11 +6234,11 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             r = rows_t[idx]
             # the output time from the file when the run is too large to load all (each ~4 bytes per
             # particle and output time)
-            w = np.nan_to_num(np.asarray(frames.values_at("mass", t, r), dtype=float))
-            depth = -np.nan_to_num(np.asarray(frames.values_at("z", t, r), dtype=float))
+            w = np.nan_to_num(np.asarray(frames.values_at("mass", t, r, wait=False), dtype=float))
+            depth = -np.nan_to_num(np.asarray(frames.values_at("z", t, r, wait=False), dtype=float))
             water = np.ones(len(r), dtype=bool)
             if len(is_sediment):
-                sp = np.clip(np.nan_to_num(frames.values_at("specie", t, r)), 0, len(is_sediment) - 1).astype(int)
+                sp = np.clip(np.nan_to_num(frames.values_at("specie", t, r, wait=False)), 0, len(is_sediment) - 1).astype(int)
                 water = ~is_sediment[sp]
             h, _, _ = np.histogram2d(np.clip(depth[water], 0, z_edges[-1] - 1e-3), along[water],
                                      bins=(z_edges, x_edges), weights=w[water])
@@ -6227,14 +6311,14 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             idx_all, along_all = _in_band(np.arange(frames.lon.shape[0]), t_index)
             others = ~np.isin(idx_all, rows)
             if others.any():
-                z_o = np.asarray(frames.values_at("z", t_index, idx_all[others]), dtype=float)
+                z_o = np.asarray(frames.values_at("z", t_index, idx_all[others], wait=False), dtype=float)
                 ax.scatter(along_all[others] / 1000, -np.nan_to_num(z_o), s=6, c="0.75", edgecolors="none",
                            zorder=3)
                 n_shown += int(others.sum())
         if show in ("particles", "both") and len(rows):
             idx, along = _in_band(rows, t_index)
             if len(idx):
-                z = np.asarray(frames.values_at("z", t_index, rows[idx]), dtype=float)
+                z = np.asarray(frames.values_at("z", t_index, rows[idx], wait=False), dtype=float)
                 colors = np.asarray(points_layer.face_color)
                 if len(colors) == len(rows):
                     colors = colors[idx].copy()
@@ -6283,7 +6367,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             line_layer.remove_selected()
             return  # its own data event comes back here
         try:
-            frames.load_if_fits("z")
+            frames.load_in_background("z")  # until then each output time's depth from the file
             state["geom"] = _geometry()
             if state["new"] and state["geom"] is not None:  # a new transect: a band 5 % of its length wide
                 state["new"] = False
@@ -6451,27 +6535,64 @@ def main():
         else:
             ds = viewer_io.open_trajectory_files(files)
             args.subset_key = {"files": str(args.input)}
-        if args.start or args.end or args.output_step or args.every > 1:
-            ds = viewer_io.subset_dataset(ds, start=args.start, end=args.end, step_hours=args.output_step,
-                                          every=args.every)
-            if args.start or args.end:
-                n_rows = ds.sizes["trajectory"]
-                ds = viewer_io.trim_inactive_rows(ds)
-                log(f"Rows with particles in the window: {ds.sizes['trajectory']} of {n_rows}")
-            args.subset_key = {**getattr(args, "subset_key", {}),
-                               "subset": (args.start, args.end, args.output_step, args.every)}
-            log(f"Loading {ds.sizes['trajectory']} particles x {ds.sizes['time']} output times "
-                f"({ds.time.values[0]} .. {ds.time.values[-1]})")
-        # lon, lat, plus z, mass, specie when a concentration map is made at startup; float32 each
-        n_vars = 2 if args.conc_period == "particles" else 5
-        viewer_io.check_load_memory(n_vars * 4 * ds.sizes["trajectory"] * ds.sizes["time"],
-                                    **_load_steps(ds, args.every))
-        # with depth (transect, 3D) and the map positions when they are kept
-        hint = viewer_io.load_memory_hint((n_vars + 3) * 4 * ds.sizes["trajectory"] * ds.sizes["time"],
-                                          **_load_steps(ds, args.every))
-        if hint:
-            log(hint)
-            print(hint, flush=True)
+        ds_opened, key_opened = ds, getattr(args, "subset_key", {})
+        while True:
+            ds = ds_opened
+            if args.start or args.end or args.output_step or args.every > 1:
+                ds = viewer_io.subset_dataset(ds, start=args.start, end=args.end, step_hours=args.output_step,
+                                              every=args.every)
+                if args.start or args.end:
+                    n_rows = ds.sizes["trajectory"]
+                    ds = viewer_io.trim_inactive_rows(ds)
+                    log(f"Rows with particles in the window: {ds.sizes['trajectory']} of {n_rows}")
+                args.subset_key = {**key_opened, "subset": (args.start, args.end, args.output_step, args.every)}
+                log(f"Loading {ds.sizes['trajectory']} particles x {ds.sizes['time']} output times "
+                    f"({ds.time.values[0]} .. {ds.time.values[-1]})")
+            # lon, lat, plus z, mass, specie when a concentration map is made at startup; float32 each; wanted:
+            # with depth (transect, 3D) and the map positions when they are kept
+            n_vars = 2 if args.conc_period == "particles" else 5
+            n_values = ds.sizes["trajectory"] * ds.sizes["time"]
+            # compact (each particle's active output times only) when large and mostly empty slots, e.g.
+            # a long run with continuous release
+            args.compact = False
+            if 8 * n_values > 1e9:
+                fill = viewer_io.estimate_fill(ds)
+                args.compact = fill < 0.5
+                log(f"Particles in about {fill:.0%} of the (particle, output time) slots"
+                    + (": kept compact, each particle's active output times only" if args.compact else ""))
+                if args.compact:
+                    n_values = int(n_values * min(1.0, fill * 1.1))  # with a margin: a span can have gaps
+            steps = _load_steps(ds, args.every)
+            choices = viewer_io.load_memory_choices(n_vars * 4 * n_values, (n_vars + 3) * 4 * n_values, **steps)
+            if choices is None:
+                break
+            message, fits, reductions = choices
+            log(message)
+            options = ["Continue as it is" if fits else "Load anyway (may run out of memory)"]
+            for step, every, gb, gb_needed, lean in reductions:
+                what = [f"--output-step {step:g}"] if step != steps["step_hours"] else []
+                what += [f"--every {every}"] if every != args.every else []
+                options.append(f"{' '.join(what)}: " + (
+                    f"only the positions kept, {gb_needed:.1f} GB (depth read from the file and map positions "
+                    f"converted as shown: slower playback)"
+                    if lean else f"about {gb:.1f} GB"))
+            options.append("Exit")
+            picked = _choose_in_terminal(message + ".", options, default=0 if fits or len(options) == 2 else 1)
+            if picked is None:  # no terminal: as before, the advice
+                if not fits:
+                    viewer_io.check_load_memory(n_vars * 4 * n_values, **steps)
+                print(viewer_io.load_memory_hint((n_vars + 3) * 4 * n_values, **steps), flush=True)
+                break
+            if picked == len(options) - 1:
+                raise SystemExit(0)
+            if picked == 0:
+                break
+            step, every = reductions[picked - 1][:2]
+            if step != steps["step_hours"]:
+                args.output_step = step
+            args.every = every
+            log(f"Loading less, chosen at start-up: {options[picked].split(':')[0]}")
+            print(f"Next time, the same with: {options[picked].split(':')[0]}", flush=True)
     viewer_io.validate_stitched_or_raise(ds)
     # the run's own Norkyst source: its local his files when reachable, else its THREDDS reader
     _his_dir = viewer_io.norkyst_his_dir_from_readers(ds)
@@ -6565,8 +6686,12 @@ def main():
             weights = weights[::args.every]
         if "odv_rows" in ds.attrs:
             weights = weights[slice(*ds.attrs["odv_rows"])]
+    t_load = time.time()
     frames = viewer_io.PerFrameParticles(ds, variables=extra_vars, eager_variables=eager_vars,
-                                          row_mask=row_mask, weights=weights)
+                                          row_mask=row_mask, weights=weights, compact=getattr(args, "compact", False))
+    if isinstance(frames.lon, viewer_io.Ragged):
+        log(f"Positions loaded compact in {time.time() - t_load:.0f} s: {frames.n_slots:,} of "
+            f"{frames.lon.size:,} slots ({8 * frames.n_slots / 1e9:.1f} GB instead of {8 * frames.lon.size / 1e9:.1f})")
     seed_cache = {}
 
     def apply_seed_filter(workers, bounds, area=None):
@@ -6611,17 +6736,34 @@ def main():
     # branch) keeps the hot path doing exactly the same O(active-particle-
     # count) slicing it always did, regardless of --projection.
     if projection is None:
-        lon_c = 0.5 * (float(np.nanmin(frames.lon)) + float(np.nanmax(frames.lon)))
-        lat_c = 0.5 * (float(np.nanmin(frames.lat)) + float(np.nanmax(frames.lat)))
+        lon_v, lat_v = viewer_io.flat_values(frames.lon), viewer_io.flat_values(frames.lat)
+        lon_c = 0.5 * (float(np.nanmin(lon_v)) + float(np.nanmax(lon_v)))
+        lat_c = 0.5 * (float(np.nanmin(lat_v)) + float(np.nanmax(lat_v)))
         projection = Projection(f"+proj=laea +lat_0={lat_c:.1f} +lon_0={lon_c:.1f} +datum=WGS84 +units=m +no_defs")
         log(f"Display projection: auto, equal-area centred on {lat_c:.1f}N {lon_c:.1f}E (scale={projection.scale})")
     log(f"Pre-transforming particle positions for display (projection={projection.name})...")
     # kept when they take at most a quarter of the free memory, else converted when shown (~4 ms per
     # 35000 particles); frames.disp_extent: (row min, row max, col min, col max) over the whole run
     free = viewer_io.memory_available_bytes()
-    keep_disp = not free or 8 * frames.lon.size <= 0.25 * free
+    keep_disp = not free or 8 * frames.n_slots <= 0.25 * free
     block = max(1, 20_000_000 // frames.lon.shape[1])
-    if keep_disp:
+    compact = isinstance(frames.lon, viewer_io.Ragged)
+    if compact:  # converted from the packed values (no full arrays), the extent from them or a sample
+        lon_v, lat_v = frames.lon.values, frames.lat.values
+        if keep_disp:
+            row_v, col_v = np.empty_like(lon_v), np.empty_like(lon_v)
+            for i in range(0, len(lon_v), 20_000_000):
+                row_v[i:i + 20_000_000], col_v[i:i + 20_000_000] = to_display_xy(
+                    lon_v[i:i + 20_000_000], lat_v[i:i + 20_000_000], projection)
+            frames.row_disp, frames.col_disp = frames.lon.like(row_v), frames.lon.like(col_v)
+        else:
+            frames.row_disp, frames.col_disp = _DisplayCoord.pair(frames, projection)
+            k = max(1, len(lon_v) // 5_000_000)
+            row_v, col_v = to_display_xy(lon_v[::k], lat_v[::k], projection)
+        frames.disp_extent = _display_extent(np.asarray(row_v)[None], np.asarray(col_v)[None], 1)
+        if not keep_disp:
+            log(f"Map positions converted when shown, not kept ({8 * frames.n_slots / 1e9:.1f} GB saved)")
+    elif keep_disp:
         # in blocks of particles into float32 (a few mm off): all at once, pyproj's float64 copies
         # took ~40 bytes per particle and time step, and a large run was killed for memory
         frames.row_disp = np.empty(frames.lon.shape, dtype=np.float32)
@@ -6665,11 +6807,9 @@ def main():
     # separate ds["lon"].values/ds["lat"].values call -- that used to be
     # a second full load of the exact same ~1.6GB arrays (confirmed cost:
     # ~24s on a real 180k-particle run).
-    finite = np.isfinite(frames.lon) & np.isfinite(frames.lat)
-    land_bounds = (
-        float(np.min(frames.lat[finite])), float(np.max(frames.lat[finite])),
-        float(np.min(frames.lon[finite])), float(np.max(frames.lon[finite])),
-    )
+    _lon_f, _lat_f = viewer_io.finite_positions(frames.lon, frames.lat)
+    land_bounds = (float(np.min(_lat_f)), float(np.max(_lat_f)), float(np.min(_lon_f)), float(np.max(_lon_f)))
+    del _lon_f, _lat_f
     # the run's own land when OpenDrift's auto landmask (global_landmask: roaring_landmask GSHHG) gave it
     auto_landmask = "global_landmask" in str(ds.attrs.get("reader_land_binary_mask", ds.attrs.get("readers", "")))
     if args.land != "auto":
@@ -7350,10 +7490,7 @@ def main():
     # argmax's "first True index" trick would otherwise silently return
     # index 0 -- has_seed filters those out rather than plotting a bogus
     # point at that row's (NaN) t=0 position.
-    finite = np.isfinite(frames.lon) & np.isfinite(frames.lat)
-    all_has_seed = finite.any(axis=1)
-    all_first_idx = np.argmax(finite, axis=1)
-    del finite
+    all_has_seed, all_first_idx = viewer_io.first_positions(frames.lon, frames.lat)
 
     def seed_layer_data():
         has_seed = all_has_seed if frames.row_mask is None else all_has_seed & frames.row_mask
@@ -7765,6 +7902,14 @@ def main():
             target = _conc_target(settings)
             target.apply(result, settings, t_index)
             _recolor_conc()  # layers made now take the chosen colormap too
+            _show_conc_set(target)
+            for key, layer in target.layers.items():
+                hover_add(layer, {"water": WATER_CONCENTRATION_UNITS,
+                                  "sediment": SEDIMENT_CONCENTRATION_UNITS}.get(key, _total_mass_units))
+            _apply_land(result, target)
+
+        def _show_conc_set(target):
+            """target's layers shown, the other set's hidden"""
             _last_upd[0] = target
             if _filtered_upd:
                 # the set just computed is shown; a filtered one hides every other concentration
@@ -7781,9 +7926,22 @@ def main():
                 for layer in target.layers.values():
                     if layer is not None:
                         layer.visible = True
-            for key, layer in target.layers.items():
-                hover_add(layer, {"water": WATER_CONCENTRATION_UNITS,
-                                  "sediment": SEDIMENT_CONCENTRATION_UNITS}.get(key, _total_mass_units))
+
+        def _on_only_filtered(on):
+            """the button: the other map at once when it was made already, else a click on Compute makes it"""
+            target = _filtered_upd[0] if on and _filtered_upd else None if on else update_concentration
+            shown = getattr(target, "shown_settings", lambda: None)() if target is not None else None
+            if shown is None:
+                return
+            _show_conc_set(target)
+            _apply_land({}, target)
+            conc_panel.status.setText("Showing the map of all particles" if not on else
+                                      f"Showing the map of only the filtered particles ({shown.get('filter_text', '')}): "
+                                      "Compute makes it again for the filters now")
+            target(get_current_t_index())
+
+        def _apply_land(result, target):
+            """the land result made, the concentration under the land, target's colorbar"""
             if "land" in result:
                 names, meshes = result["land"]
                 land_names = all_land_names()
@@ -7828,7 +7986,8 @@ def main():
                                      ("Sediment", "sediment", SEDIMENT_CONCENTRATION_UNITS)):
                 layer = target.layers.get(key)
                 if layer is not None:  # the panel's layer, labelled with its current grid
-                    groups[role] = [(args.grid, layer, units)] + [
+                    grid = (getattr(target, "shown_settings", lambda: None)() or {}).get("grid", args.grid)
+                    groups[role] = [(grid, layer, units)] + [
                         e for e in groups.get(role, []) if e[1] is not layer]
             _ensure_colorbar(groups)
 
@@ -7861,6 +8020,7 @@ def main():
             export_dir=str(Path(str(args.input)).parent), coastline=args.coastline, land=panel_start["land"],
             on_colormap=_set_conc_colormap,
         )
+        conc_panel.only_filtered.toggled.connect(_on_only_filtered)
         bind_dock("Concentration", add_dock(conc_panel, name="Concentration", area="left", visible=False))
         if update_concentration.startup is not None:
             # the --conc-period/--grid/--zlevels concentration asked for on the command line
@@ -7960,6 +8120,12 @@ def main():
     # napari's own layer-controls panel) without that silently breaking
     # clicking -- see on_point_click's own docstring for the confirmed bug
     # this fixes.
+    def _filtered_conc():
+        """the topmost map of only the filtered particles that is shown, else None"""
+        return next((u for u in reversed(extra_conc_updates) if getattr(u, "shown_filter", None) is not None
+                     and u.shown_filter() is not None
+                     and any(u.layers[k] is not None and u.layers[k].visible for k in ("water", "sediment"))), None)
+
     click_callback = on_point_click(
         points_layer, get_current_rows, get_selected_rows, set_selected,
         ds, pid_lookup, available_vars, inspector,
@@ -7973,7 +8139,7 @@ def main():
         conc_water_layer=conc_water_layer, conc_sediment_layer=conc_sediment_layer,
         is_sediment_specie=is_sediment_specie,
         fetch_velocity_timeseries_async=_fetch_velocity_timeseries_async,
-        rank_window=args.rank_window, top_n=args.rank_top or 10**9,
+        rank_window=args.rank_window, top_n=args.rank_top or 10**9, get_filtered_conc=_filtered_conc,
     )
     for layer in list(viewer.layers):
         layer.mouse_drag_callbacks.append(click_callback)

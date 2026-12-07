@@ -234,6 +234,37 @@ def load_memory_advice(n_bytes, *, step_hours, output_hours, every, what="the pa
             f"is free: load fewer output times or particles, {hint}")
 
 
+def load_memory_choices(n_needed, n_wanted, *, step_hours, output_hours, every):
+    """When loading takes more than half the free memory (n_wanted: with depth and the map positions) or does
+    not fit (n_needed, the positions alone, over 70 %): (message, fits, [(output step h, every, GB wanted, GB
+    needed, lean)]), the reductions to choose from, least first; lean: only the positions fit in half the free
+    memory (depth and map positions then read or converted when shown); else None"""
+    free = memory_available_bytes()
+    if not free or n_wanted <= 0.5 * free:
+        return None
+    steps = [step_hours] + [s for s in (1, 2, 3, 6, 12, 24, 48) if s >= 2 * step_hours - 1e-9
+                            and abs(s / output_hours - round(s / output_hours)) < 1e-6]
+    choices = {(s, e) for s in steps[:6] for e in (every, 2 * every, 5 * every, 10 * every)} - {(step_hours, every)}
+    factor = {c: step_hours / c[0] * every / c[1] for c in choices}
+    sized = sorted(((s, e, n_wanted * factor[s, e] / 1e9, n_needed * factor[s, e] / 1e9) for s, e in choices),
+                   key=lambda c: -c[2])
+    kinds = (lambda c: c[1] == every, lambda c: c[0] == step_hours, lambda c: c[0] != step_hours and c[1] != every)
+    # of each kind (fewer output times, fewer particles, both) the least reduction that fits in half the free memory
+    small = [c for c in sized if c[2] * 1e9 <= 0.5 * free]
+    picked = [next((c for c in small if kind(c)), None) for kind in kinds]
+    picked = [(*c, False) for c in picked if c is not None]
+    # and when the positions alone fit with less reduction: the least of those, fewer output times preferred
+    lean = [c for c in sized if c[3] * 1e9 <= 0.5 * free and c[2] * 1e9 > 0.5 * free]
+    lean = next((c for c in lean if kinds[0](c)), lean[0] if lean else None)
+    if lean is not None and n_needed > 0.5 * free:
+        picked.append((*lean, True))
+    picked = sorted(set(picked), key=lambda c: -c[2])
+    fits = n_needed <= 0.7 * free
+    message = (f"Loading the particles takes about {n_wanted / 1e9:.1f} GB of the {free / 1e9:.1f} GB free memory"
+               + ("" if fits else f"; at least {n_needed / 1e9:.1f} GB, which does not fit"))
+    return message, fits, picked
+
+
 def check_load_memory(n_bytes, **kw):
     """load_memory_advice, as a SystemExit"""
     advice = load_memory_advice(n_bytes, **kw)
@@ -246,6 +277,7 @@ def subset_dataset(ds: xr.Dataset, *, start=None, end=None, step_hours=None, eve
     step_hours and 1 particle in `every` (each then weighs `every` times
     more, see particle_weight). Lazy: nothing is read here."""
     n_traj = ds.sizes["trajectory"]
+    full = ds
     ds = ds.sel(time=slice(start, end))
     if ds.sizes["time"] == 0:
         raise SystemExit(f"no output times between {start} and {end}")
@@ -255,9 +287,57 @@ def subset_dataset(ds: xr.Dataset, *, start=None, end=None, step_hours=None, eve
         stride = round(step_hours * 3600 / dt) if dt else 1
         if stride < 1 or abs(stride * dt - step_hours * 3600) > 1:
             raise SystemExit(f"--output-step {step_hours} h is not a multiple of the output step ({dt / 3600:g} h)")
+    t0 = int(np.searchsorted(full["time"].values, ds["time"].values[0]))
     ds = ds.isel(time=slice(None, None, stride), trajectory=slice(None, None, every))
-    ds.attrs.update(odv_every=every, odv_n_trajectory_file=n_traj, odv_time_stride=stride)
+    ds.attrs.update(odv_every=every, odv_n_trajectory_file=n_traj, odv_time_stride=stride,
+                    odv_source=StridedSource(full, 0, every, t0, stride))
     return ds
+
+
+class StridedSource:
+    """Where a subset_dataset's rows and output times are in the file: row r at r0 + r * r_step, output
+    time t at t0 + t * t_step. read() takes a contiguous block of the file and thins it in memory: netCDF's
+    own strided reads are many times slower (every chunk is decompressed either way)."""
+
+    def __init__(self, ds, r0, r_step, t0, t_step):
+        self.ds, self.r0, self.r_step, self.t0, self.t_step = ds, r0, r_step, t0, t_step
+
+    def __repr__(self):
+        return f"StridedSource(r0={self.r0}, r_step={self.r_step}, t0={self.t0}, t_step={self.t_step})"
+
+    def shifted(self, rows: int):
+        """the same, rows further down (trim_inactive_rows)"""
+        return StridedSource(self.ds, self.r0 + rows * self.r_step, self.r_step, self.t0, self.t_step)
+
+
+def read(ds: xr.Dataset, var: str, rows=slice(None), times=slice(None)) -> np.ndarray:
+    """ds[var] for rows (a slice) and times (a slice or one index), read as contiguous blocks of the
+    file (at most ~50 M values each) when ds is a thinned subset (StridedSource)"""
+    src = ds.attrs.get("odv_source")
+    if not isinstance(src, StridedSource) or (src.r_step == 1 and src.t_step == 1):
+        v = ds[var].isel(trajectory=rows)
+        return (v.isel(time=times) if "time" in v.dims else v).values
+    r_start, r_stop, _ = rows.indices(ds.sizes["trajectory"])
+    r_stop = max(r_start, r_stop)
+    v = src.ds[var]
+    if "time" not in v.dims:
+        return v.isel(trajectory=slice(src.r0 + r_start * src.r_step, src.r0 + r_stop * src.r_step)).values[::src.r_step]
+    if isinstance(times, slice):
+        t_start, t_stop, _ = times.indices(ds.sizes["time"])
+        t_stop = max(t_start, t_stop)
+        t_file = slice(src.t0 + t_start * src.t_step, src.t0 + t_stop * src.t_step)
+        width = (t_stop - t_start) * src.t_step
+    else:
+        t_file, width = src.t0 + int(times) * src.t_step, 1
+    step = max(1, 50_000_000 // max(width * src.r_step, 1))
+    parts = []
+    for i in range(r_start, r_stop, step):
+        j = min(i + step, r_stop)
+        block = v.isel(trajectory=slice(src.r0 + i * src.r_step, src.r0 + (j - 1) * src.r_step + 1), time=t_file).values
+        parts.append(block[::src.r_step, ::src.t_step] if block.ndim == 2 else block[::src.r_step])
+    if not parts:
+        return np.empty((0, t_stop - t_start) if isinstance(times, slice) else (0,), dtype=v.dtype)
+    return np.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
 def trim_inactive_rows(ds: xr.Dataset, block: int = 200_000) -> xr.Dataset:
@@ -267,12 +347,12 @@ def trim_inactive_rows(ds: xr.Dataset, block: int = 200_000) -> xr.Dataset:
     window in blocks of rows; first the window's first and last output time only, which settle it
     when the first row is there at the start and the last row at the end (nothing to cut)."""
     n = ds.sizes["trajectory"]
-    edge = [np.flatnonzero(np.isfinite(ds["lon"].isel(time=i).values)) for i in (0, -1)]
+    edge = [np.flatnonzero(np.isfinite(read(ds, "lon", times=i % ds.sizes["time"]))) for i in (0, -1)]
     if edge[0].size and edge[0][0] == 0 and edge[1].size and edge[1][-1] == n - 1:
         return ds
     first, last = None, None
     for a in range(0, n, block):
-        active = np.flatnonzero(np.isfinite(ds["lon"].isel(trajectory=slice(a, a + block)).values).any(axis=1))
+        active = np.flatnonzero(np.isfinite(read(ds, "lon", rows=slice(a, a + block))).any(axis=1))
         if active.size:
             first = a + int(active[0]) if first is None else first
             last = a + int(active[-1])
@@ -280,6 +360,8 @@ def trim_inactive_rows(ds: xr.Dataset, block: int = 200_000) -> xr.Dataset:
         raise SystemExit("no particles in this time window")
     ds = ds.isel(trajectory=slice(first, last + 1))
     ds.attrs.update(odv_rows=(first, last + 1))
+    if isinstance(ds.attrs.get("odv_source"), StridedSource):
+        ds.attrs["odv_source"] = ds.attrs["odv_source"].shifted(first)
     return ds
 
 
@@ -314,10 +396,11 @@ def bbox_particle_mask(ds: xr.Dataset, bounds: tuple) -> np.ndarray:
     to keep in sync, and nothing to get wrong by mixing the two up.
     """
     lat_min, lat_max, lon_min, lon_max = bounds
-    lon = ds["lon"].values
-    lat = ds["lat"].values
-    in_box = (lat >= lat_min) & (lat <= lat_max) & (lon >= lon_min) & (lon <= lon_max)
-    mask = in_box.any(axis=1)
+    mask = np.zeros(ds.sizes["trajectory"], dtype=bool)
+    step = max(1, 20_000_000 // max(ds.sizes["time"], 1))  # contiguous blocks of rows: never all at once
+    for i in range(0, len(mask), step):
+        lon, lat = read(ds, "lon", rows=slice(i, i + step)), read(ds, "lat", rows=slice(i, i + step))
+        mask[i:i + step] = ((lat >= lat_min) & (lat <= lat_max) & (lon >= lon_min) & (lon <= lon_max)).any(axis=1)
     n_keep = int(mask.sum())
     print(
         f"--passing-bounds filter: {n_keep} / {ds.sizes['trajectory']} particles pass "
@@ -341,9 +424,7 @@ def seed_particle_mask(ds: xr.Dataset, lon: np.ndarray, lat: np.ndarray, workers
         return None
     c = cache if cache is not None else {}
     if "seeded" not in c:
-        finite = np.isfinite(lon) & np.isfinite(lat)
-        c["seeded"] = finite.any(axis=1)
-        c["first"] = np.argmax(finite, axis=1)
+        c["seeded"], c["first"] = first_positions(lon, lat)
         rows = np.arange(len(c["first"]))
         c["slon"], c["slat"] = lon[rows, c["first"]], lat[rows, c["first"]]
     seeded, first = c["seeded"], c["first"]
@@ -554,9 +635,228 @@ def build_tracks_data(ds: xr.Dataset) -> tuple:
 # into memory ONCE, then build each frame's visible-particle set via a plain
 # numpy slice (O(per-frame-active), microseconds) instead of going through
 # napari's Tracks machinery or re-reading the file per frame.
+class Spans:
+    """Each particle's active output times, for Ragged: first (its first finite position), length (to its
+    last), offset (where its values start in the packed arrays)"""
+
+    def __init__(self, first, length, n_time):
+        self.first = np.asarray(first, dtype=np.int32)
+        self.length = np.asarray(length, dtype=np.int32)
+        self.offset = np.concatenate([[0], np.cumsum(self.length, dtype=np.int64)[:-1]])
+        self.n_time = int(n_time)
+        self.n_values = int(self.length.sum(dtype=np.int64))
+        self._at = (None, None)
+
+    @property
+    def seeded(self):
+        return self.length > 0
+
+    def mask(self, rows: slice) -> np.ndarray:
+        """(rows, time) bool: inside each row's span"""
+        t = np.arange(self.n_time)
+        first, length = self.first[rows, None], self.length[rows, None]
+        return (t >= first) & (t < first + length)
+
+    def at(self, t: int):
+        """(rows active at output time t, their index in the packed values); the last one kept (each
+        frame asks for several variables at the same time)"""
+        if self._at[0] != t:
+            k = t - self.first
+            rows = np.nonzero((k >= 0) & (k < self.length))[0]
+            self._at = (t, (rows, self.offset[rows] + k[rows]))
+        return self._at[1]
+
+    def index(self, rows, cols):
+        """the packed index of each (rows, cols) pair (arrays broadcast together), -1 outside the spans"""
+        k = cols - self.first[rows]
+        inside = (k >= 0) & (k < self.length[rows])
+        return np.where(inside, self.offset[rows] + k, -1)
+
+
+class Ragged:
+    """A (particle, output time) array keeping only each particle's span of active output times (Spans):
+    a run with continuous release keeps a small part of its rows' output times. Indexed as the full
+    array ([:, t], [row, :], [rows, t], np.ix_, slices of rows or output times), giving NaN outside the
+    spans; values: the packed values"""
+    ndim = 2
+
+    def __init__(self, spans: Spans, values: np.ndarray):
+        self.spans, self.values = spans, values
+        self.shape = (len(spans.first), spans.n_time)
+        self.size = self.shape[0] * self.shape[1]
+        self.dtype = values.dtype
+
+    @property
+    def nbytes(self):
+        return self.values.nbytes
+
+    def _axis(self, key, n):
+        """(index array, whether it was one int)"""
+        if isinstance(key, slice):
+            return np.arange(*key.indices(n)), False
+        if isinstance(key, (int, np.integer)):
+            return np.array([key if key >= 0 else key + n]), True
+        key = np.asarray(key)
+        if key.dtype == bool:
+            return np.nonzero(key)[0], False
+        return key.astype(np.int64), False
+
+    def __getitem__(self, key):
+        if not isinstance(key, tuple):
+            key = (key, slice(None))
+        r_key, c_key = key
+        if (isinstance(r_key, slice) and r_key == slice(None) and isinstance(c_key, (int, np.integer))):
+            rows, idx = self.spans.at(int(c_key))  # a whole output time: each frame
+            out = np.full(self.shape[0], np.nan, dtype=self.dtype)
+            out[rows] = self.values[idx]
+            return out
+        if (isinstance(r_key, slice) and r_key.step in (None, 1) and isinstance(c_key, slice)
+                and c_key.step in (None, 1)):
+            return self._block(*r_key.indices(self.shape[0])[:2], *c_key.indices(self.shape[1])[:2])
+        rows, r_one = self._axis(r_key, self.shape[0])
+        cols, c_one = self._axis(c_key, self.shape[1])
+        plain = (slice, int, np.integer)
+        both_arrays = not isinstance(r_key, plain) and not isinstance(c_key, plain)
+        # two arrays broadcast together (pairs, np.ix_), as numpy; else every row with every output time
+        R, C = np.broadcast_arrays(rows, cols) if both_arrays else np.broadcast_arrays(rows[:, None], cols[None, :])
+        out = np.full(R.shape, np.nan, dtype=self.dtype)
+        flat_r, flat_c, flat_out = R.ravel(), C.ravel(), out.reshape(-1)
+        step = 8_000_000
+        for i in range(0, flat_r.size, step):
+            idx = self.spans.index(flat_r[i:i + step], flat_c[i:i + step])
+            inside = idx >= 0
+            flat_out[i:i + step][inside] = self.values[idx[inside]]
+        if not both_arrays:
+            if r_one and c_one:
+                return out[0, 0]
+            if r_one:
+                return out[0]
+            if c_one:
+                return out[:, 0]
+        return out
+
+    def _block(self, r0, r1, c0, c1):
+        """[r0:r1, c0:c1], copying each particle's part inside it (the concentration maps' column blocks)"""
+        r1, c1 = max(r0, r1), max(c0, c1)
+        out = np.full((r1 - r0, c1 - c0), np.nan, dtype=self.dtype)
+        first = self.spans.first[r0:r1].astype(np.int64)
+        a = np.maximum(first, c0)
+        b = np.minimum(first + self.spans.length[r0:r1], c1)
+        has = np.nonzero(b > a)[0]
+        counts = (b - a)[has]
+        if len(has):
+            within = np.arange(int(counts.sum())) - np.repeat(np.cumsum(counts) - counts, counts)
+            src = np.repeat(self.spans.offset[r0:r1][has] + a[has] - first[has], counts) + within
+            out[np.repeat(has, counts), np.repeat(a[has] - c0, counts) + within] = self.values[src]
+        return out
+
+    def __array__(self, dtype=None, copy=None):
+        out = self[:, :]
+        return out if dtype is None else out.astype(dtype)
+
+    def like(self, values):
+        """the same spans, other values"""
+        return Ragged(self.spans, values)
+
+
+def flat_values(arr) -> np.ndarray:
+    """every value of a (particle, output time) array, in one flat array: Ragged's packed ones (the
+    others are NaN anyway), else all"""
+    return arr.values if isinstance(arr, Ragged) else np.asarray(arr).reshape(-1)
+
+
+def finite_positions(lon, lat) -> tuple:
+    """(lon, lat) of every finite position, flat"""
+    lon_v, lat_v = flat_values(lon), flat_values(lat)
+    seen = np.isfinite(lon_v) & np.isfinite(lat_v)
+    return lon_v[seen], lat_v[seen]
+
+
+def first_positions(lon, lat) -> tuple:
+    """(seeded, first): which particles have a finite position, and the index of their first"""
+    if isinstance(lon, Ragged):
+        return lon.spans.seeded, lon.spans.first.astype(np.int64)
+    seeded = np.zeros(lon.shape[0], dtype=bool)
+    first = np.zeros(lon.shape[0], dtype=np.int64)
+    step = max(1, 20_000_000 // max(lon.shape[1], 1))
+    for i in range(0, lon.shape[0], step):
+        finite = np.isfinite(lon[i:i + step]) & np.isfinite(lat[i:i + step])
+        seeded[i:i + step], first[i:i + step] = finite.any(axis=1), np.argmax(finite, axis=1)
+    return seeded, first
+
+
+def row_min_max(arr) -> tuple:
+    """(nanmin, nanmax) of each particle's values"""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All-NaN (slice|axis)")
+        if not isinstance(arr, Ragged):
+            return np.nanmin(arr, axis=1), np.nanmax(arr, axis=1)
+        lo = np.full(arr.shape[0], np.nan, dtype=arr.dtype)
+        hi = lo.copy()
+        has = arr.spans.length > 0
+        starts = arr.spans.offset[has]
+        if len(starts):
+            lo[has] = np.fmin.reduceat(arr.values, starts)
+            hi[has] = np.fmax.reduceat(arr.values, starts)
+        return lo, hi
+
+
+def load_compact(ds: xr.Dataset, on_progress=None) -> tuple:
+    """ds's lon and lat as Ragged, read a block of rows at a time (the full arrays never in memory)"""
+    n_rows, n_time = ds.sizes["trajectory"], ds.sizes["time"]
+    chunks = ds["lon"].encoding.get("chunksizes")
+    chunk_rows = int(chunks[ds["lon"].dims.index("trajectory")]) if chunks else 4096
+    step = max(chunk_rows, chunk_rows * (20_000_000 // max(chunk_rows * n_time, 1)))
+    firsts, lengths, lons, lats = [], [], [], []
+    t = np.arange(n_time)
+    for i in range(0, n_rows, step):
+        lon, lat = read(ds, "lon", rows=slice(i, i + step)), read(ds, "lat", rows=slice(i, i + step))
+        finite = np.isfinite(lon) & np.isfinite(lat)
+        has = finite.any(axis=1)
+        first = np.where(has, np.argmax(finite, axis=1), 0)
+        last = np.where(has, n_time - 1 - np.argmax(finite[:, ::-1], axis=1), -1)
+        inside = (t >= first[:, None]) & (t <= last[:, None])
+        firsts.append(first)
+        lengths.append(last - first + 1)
+        lons.append(lon[inside])
+        lats.append(lat[inside])
+        if on_progress is not None:
+            on_progress(min(i + step, n_rows) / n_rows)
+    spans = Spans(np.concatenate(firsts), np.concatenate(lengths), n_time)
+    lon = Ragged(spans, np.concatenate(lons).astype(np.float32, copy=False))
+    del lons
+    lat = Ragged(spans, np.concatenate(lats).astype(np.float32, copy=False))
+    return lon, lat
+
+
+def pack_like(spans: Spans, read_rows) -> np.ndarray:
+    """the values of a (particle, output time) variable inside spans, read_rows(slice) giving a block of
+    its rows"""
+    n_rows = len(spans.first)
+    step = max(1, 20_000_000 // max(spans.n_time, 1))
+    out = np.empty(spans.n_values, dtype=np.float32)
+    for i in range(0, n_rows, step):
+        rows = slice(i, min(i + step, n_rows))
+        values = np.asarray(read_rows(rows))
+        if values.ndim == 1:  # one value per particle
+            values = np.broadcast_to(values[:, None], (len(values), spans.n_time))
+        packed = values[spans.mask(rows)]
+        o0 = spans.offset[rows.start]
+        out[o0:o0 + len(packed)] = packed
+    return out
+
+
+def estimate_fill(ds: xr.Dataset, n_samples: int = 8) -> float:
+    """about the share of (particle, output time) slots with a particle, from a few output times"""
+    n_time = ds.sizes["time"]
+    ts = np.unique(np.linspace(0, n_time - 1, min(n_samples, n_time)).astype(int))
+    active = [np.count_nonzero(np.isfinite(read(ds, "lon", times=int(t)))) for t in ts]
+    return float(np.mean(active)) / max(ds.sizes["trajectory"], 1)
+
+
 class PerFrameParticles:
     def __init__(self, ds: xr.Dataset, variables=None, eager_variables=("z", "mass", "specie"),
-                 row_mask=None, weights=None):
+                 row_mask=None, weights=None, compact=False, on_progress=None):
         """variables: which extra per-(trajectory,time) arrays should be
         AVAILABLE for per-frame slicing (the inspector's variable picker and
         "color particles by variable" control), beyond lon/lat -- but only
@@ -596,8 +896,9 @@ class PerFrameParticles:
         ignore) out-of-mask rows is a bounded, predictable cost; a
         scattered read is not.
         """
-        self.lon = ds["lon"].values
-        self.lat = ds["lat"].values
+        # compact: each particle's active output times only (Ragged), for a run with continuous release
+        self.lon, self.lat = (load_compact(ds, on_progress) if compact
+                              else (ds["lon"].values, ds["lat"].values))
         self.time = ds["time"].values
         self._ds = ds
         # optional (trajectory,) factor on every particle's "mass" (e.g. river runoff per element)
@@ -610,6 +911,7 @@ class PerFrameParticles:
         self.streamed = None  # load_or_stream's variable read from the file at each frame
         self._blocks = {}  # var: (t0, t1, values) of _at_time
         self._ahead = {}  # var: (t0, t1, thread, {"values"}) the next block, read in the background
+        self._loading, self._load_lock = set(), threading.Lock()  # load_in_background
         self._last_t = {}  # var: the output time _at_time gave last (playing forwards or backwards)
 
     def ensure_loaded(self, var: str) -> bool:
@@ -637,7 +939,7 @@ class PerFrameParticles:
         """(nanmin, nanmax) of var over every particle and time; from the file in blocks of rows when
         it is not loaded"""
         if var in self.extra:
-            blocks = [self.extra[var]]
+            blocks = [flat_values(self.extra[var])[None]]
         else:
             step = max(1, 20_000_000 // self.lon.shape[1])
             blocks = (self._values(var, rows=slice(i, i + step)) for i in range(0, self.lon.shape[0], step))
@@ -656,13 +958,40 @@ class PerFrameParticles:
         if var in self.extra:
             return True
         free = memory_available_bytes()
-        if free and 4 * self.lon.size > 0.4 * free:
+        if free and 4 * self.n_slots > 0.4 * free:
             return False
         return self.ensure_loaded(var)
 
-    def values_at(self, var: str, t: int, rows) -> np.ndarray:
+    def load_in_background(self, var: str) -> bool:
+        """load_if_fits on a thread, one variable at a time, so the window stays responsive; whether var is
+        loaded already"""
+        if var in self.extra:
+            return True
+        free = memory_available_bytes()
+        if var not in self._available or var in self._loading or (free and 4 * self.n_slots > 0.4 * free):
+            return False
+        self._loading.add(var)
+
+        def work():
+            try:
+                with self._load_lock:
+                    self.extra[var] = self._values(var)
+            finally:
+                self._loading.discard(var)
+        threading.Thread(target=work, daemon=True).start()
+        return False
+
+    @property
+    def n_slots(self) -> int:
+        """the values one variable holds in memory: every particle and output time, or compact its spans"""
+        return self.lon.spans.n_values if isinstance(self.lon, Ragged) else self.lon.size
+
+    def values_at(self, var: str, t: int, rows, wait: bool = True) -> np.ndarray:
         """var at output time t for rows: from memory (loaded first when it fits), else that output time
-        read from the file (a large run, where var for every particle and time does not fit)"""
+        read from the file (a large run, where var for every particle and time does not fit); wait=False:
+        from the file until load_in_background has it"""
+        if not wait and not self.load_in_background(var):
+            return self._at_time(var, t)[rows]
         if self.load_if_fits(var):
             return np.asarray(self.extra[var][rows, t])
         return self._at_time(var, t)[rows]
@@ -724,7 +1053,7 @@ class PerFrameParticles:
         """var for some rows only (sorted), from memory if loaded, else from the file: the shift-click
         ranking on a large file, where loading var for every row does not fit in memory"""
         if var in self.extra:
-            return np.asarray(self.extra[var][rows])
+            return np.asarray(self.extra[var][np.asarray(rows)])
         ds = self._ds.isel(trajectory=np.asarray(rows))
         if var == "mass":
             weight_var, factor, _ = particle_weight(self._ds)
@@ -743,6 +1072,8 @@ class PerFrameParticles:
         """ds[var], or for a file without it: mass = particle_weight, specie
         and z = 0 (NaN where the particle is not active); with t (an index or a slice) at those output
         times only, with rows for those rows only"""
+        if isinstance(self.lon, Ragged) and t is None and rows == slice(None):
+            return self._packed(var)
         ds = self._ds.isel(trajectory=rows) if rows != slice(None) else self._ds
         ds, lon = (ds, self.lon[rows]) if t is None else (ds.isel(time=t), self.lon[rows, t])
         weights = None if self.weights is None else self.weights[rows]
@@ -750,7 +1081,7 @@ class PerFrameParticles:
         if var == "mass":
             weight_var, factor, _ = particle_weight(self._ds)
             if weight_var is not None:
-                values = ds[weight_var].values
+                values = read(self._ds, weight_var, rows, slice(None) if t is None else t)
                 values = values if factor == 1.0 else values * factor
             else:
                 values = np.where(np.isfinite(lon), np.float32(factor), np.float32(np.nan))
@@ -759,14 +1090,53 @@ class PerFrameParticles:
             return values * (weights if one_time else weights[:, None])
         if var in ds.variables and ds[var].dims == ("trajectory",):
             # one value per particle: a read-only (trajectory, time) view, no copy
-            values = ds[var].values.astype(np.float32)
+            values = read(self._ds, var, rows).astype(np.float32)
             return values if one_time else np.broadcast_to(values[:, None], lon.shape)
         if var in ds.variables:
-            return ds[var].values
+            return read(self._ds, var, rows, slice(None) if t is None else t)
         return np.where(np.isfinite(lon), np.float32(0), np.float32(np.nan))
+
+    def _packed(self, var: str) -> Ragged:
+        """_values of every particle and output time, compact: read a block of rows at a time"""
+        spans = self.lon.spans
+        if var == "mass":
+            weight_var, factor, _ = particle_weight(self._ds)
+            if weight_var is None:
+                values = np.where(np.isfinite(self.lon.values), np.float32(factor), np.float32(np.nan))
+            else:
+                values = pack_like(spans, lambda r: read(self._ds, weight_var, rows=r))
+                values = values if factor == 1.0 else values * np.float32(factor)
+            if self.weights is not None:
+                values = values * np.repeat(self.weights, spans.length)
+            return self.lon.like(values.astype(np.float32, copy=False))
+        if var in self._ds.variables:
+            return self.lon.like(pack_like(spans, lambda r: read(self._ds, var, rows=r)))
+        return self.lon.like(np.where(np.isfinite(self.lon.values), np.float32(0), np.float32(np.nan)))
+
+    def _frame_compact(self, t_index: int) -> dict:
+        """frame() for compact positions: the particles active then looked up once, for every variable"""
+        rows, idx = self.lon.spans.at(t_index)
+        lon_t, lat_t = self.lon.values[idx], self.lat.values[idx]
+        finite = np.isfinite(lon_t) & np.isfinite(lat_t)
+        if self.row_mask is not None:
+            finite &= self.row_mask[rows]
+        rows, idx = rows[finite], idx[finite]
+        out = {"rows": rows, "lat": lat_t[finite], "lon": lon_t[finite]}
+
+        def at(arr):
+            return arr.values[idx] if isinstance(arr, Ragged) and arr.spans is self.lon.spans else arr[rows, t_index]
+        if hasattr(self, "row_disp"):
+            out["row_disp"], out["col_disp"] = at(self.row_disp), at(self.col_disp)
+        for var, arr in self.extra.items():
+            out[var] = at(arr)
+        if self.streamed is not None and self.streamed not in self.extra:
+            out[self.streamed] = self._at_time(self.streamed, t_index)[rows]
+        return out
 
     def frame(self, t_index: int) -> dict:
         """rows (global trajectory index) + lat/lon/extras for particles active at t_index."""
+        if isinstance(self.lon, Ragged):
+            return self._frame_compact(t_index)
         lon_t = self.lon[:, t_index]
         lat_t = self.lat[:, t_index]
         finite = np.isfinite(lon_t) & np.isfinite(lat_t)
@@ -2880,6 +3250,7 @@ def period_edges(times: np.ndarray, freq: str):
 
 def auto_grid_bounds(lon, lat, pad_frac=0.05) -> tuple:
     """(lat_min, lat_max, lon_min, lon_max) around every particle position, padded"""
+    lat, lon = flat_values(lat), flat_values(lon)
     lat_min, lat_max = float(np.nanmin(lat)), float(np.nanmax(lat))
     lon_min, lon_max = float(np.nanmin(lon)), float(np.nanmax(lon))
     dlat = max(lat_max - lat_min, 0.01) * pad_frac
@@ -3364,8 +3735,7 @@ def stack_mesh_geometry(lon, lat, *, bounds=None, margin_deg=0.0, edge_crop_cell
     if grid in ("auto", "model"):
         if bounds is None:
             bounds = auto_grid_bounds(lon, lat)
-        seen = np.isfinite(lon) & np.isfinite(lat)
-        visited = (lon[seen], lat[seen])
+        visited = finite_positions(lon, lat)
     geo_key = (grid, tuple(bounds) if bounds is not None else None, margin_deg, edge_crop_cells, res_m, source,
                id(lon), lon.shape)
     if _GEO_CACHE and _GEO_CACHE[0][0] == geo_key:
@@ -4458,10 +4828,8 @@ def _particle_lifetime_bbox(lon, lat):
         # those rows are naturally excluded rather than needing a special
         # case here.
         warnings.filterwarnings("ignore", message="All-NaN (slice|axis)")
-        lat_min = np.nanmin(lat, axis=1)
-        lat_max = np.nanmax(lat, axis=1)
-        lon_min = np.nanmin(lon, axis=1)
-        lon_max = np.nanmax(lon, axis=1)
+        lat_min, lat_max = row_min_max(lat)
+        lon_min, lon_max = row_min_max(lon)
     result = (lat_min, lat_max, lon_min, lon_max)
     _PARTICLE_BBOX_CACHE[:] = [(key, result)]
     return result
@@ -4512,8 +4880,7 @@ def _mesh_lookup(bounds=None, margin_deg=0.0, edge_crop_cells=0):
         lon, lat = _CELL_GRID["lon"], _CELL_GRID["lat"]
         if bounds is None:
             bounds = auto_grid_bounds(lon, lat)
-        seen = np.isfinite(lon) & np.isfinite(lat)
-        visited = (lon[seen], lat[seen])
+        visited = finite_positions(lon, lat)
     geo = build_concentration_mesh_geometry(bounds, margin_deg, edge_crop_cells=edge_crop_cells, grid=grid,
                                             res_m=_CELL_GRID.get("res_m"), visited=visited,
                                             source=_CELL_GRID.get("source"))
