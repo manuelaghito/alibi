@@ -5921,7 +5921,10 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     throttle_timer.timeout.connect(lambda: update(throttle["pending"], now=True))
 
     def update(t_index=None, now=False):
-        if not dock.isVisible():
+        try:
+            if not dock.isVisible():
+                return
+        except RuntimeError:  # the panel deleted (napari's ×)
             return
         if t_index is not None and not now:
             wait = throttle["last"] + TRANSECT_MIN_S - time.monotonic()
@@ -6458,6 +6461,11 @@ def main():
 
     def add_dock(widget, *, name, area, visible=True):
         dock = viewer.window.add_dock_widget(widget, name=name, area=area, menu=window_menu)
+        # napari's × deletes the panel (later updates then failed on it): hidden instead, the View panel's
+        # button brings it back
+        for close in dock.findChildren(QPushButton, "QTitleBarCloseButton"):
+            close.clicked.disconnect()
+            close.clicked.connect(lambda _checked=False, d=dock: d.setVisible(False))
         dock.setVisible(visible)
         dock.setProperty("alibi_shown_at_start", visible)
         our_docks.append(dock)
