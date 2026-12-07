@@ -1663,7 +1663,24 @@ def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float
     g_keep = sea_grid[4] if len(sea_grid) > 4 else g_land[g_faces].any(axis=1)
     parts = [(g_lon, g_lat, raised(g_lon, g_lat, g_land), g_faces[g_keep])]
     in_norkyst = covered_by(g_lon, g_lat)
-    covers = [in_norkyst]
+    if len(sea_grid) > 5:  # with_index: the outline of the cells' corners, where its seafloor ends
+        import shapely
+        i = sea_grid[5][1]
+        shape = (len(np.unique(i)), np.size(i) // len(np.unique(i)))
+        c_lon, c_lat = (0.25 * (a[:-1, :-1] + a[1:, :-1] + a[:-1, 1:] + a[1:, 1:])
+                        for a in (g_lon.reshape(shape), g_lat.reshape(shape)))
+        ring = [np.concatenate([a[0, :], a[1:, -1], a[-1, -2::-1], a[-2:0:-1, 0]]) for a in (c_lon, c_lat)]
+        outline = shapely.Polygon(np.column_stack(ring)).buffer(0)
+        shapely.prepare(outline)
+
+        def norkyst_faces(x, y, f):
+            """faces wholly within the Norkyst mesh: only these give way (vertices near it left slivers
+            uncovered along its edge)"""
+            return shapely.contains(outline, shapely.polygons(np.stack([x[f], y[f]], axis=-1)))
+    else:
+        def norkyst_faces(x, y, f):
+            return in_norkyst(x, y)[f].all(axis=1)
+    covers = []
     outer_sea = None
     if outer_grid is not None:
         o_lat, o_lon, o_depth = outer_grid
@@ -1677,16 +1694,16 @@ def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float
             c, d = idx[1:, :-1].ravel(), idx[1:, 1:].ravel()
             o_faces = np.concatenate([np.column_stack([a, b, d]), np.column_stack([a, d, c])])
             o_lat, o_lon, o_land = o_lat.ravel(), o_lon.ravel(), np.isnan(o_depth).ravel()
-            o_faces = o_faces[~in_norkyst(o_lon, o_lat)[o_faces].all(axis=1)]
+            o_faces = o_faces[~norkyst_faces(o_lon, o_lat, o_faces)]
             parts.append((o_lon, o_lat, raised(o_lon, o_lat, o_land), o_faces[o_land[o_faces].any(axis=1)]))
             outer_sea = (o_lon, o_lat, np.nan_to_num(o_depth.ravel()).astype(np.float32),
                          o_faces[(~o_land)[o_faces].any(axis=1)].astype(np.int32))
             covers.append(covered_by(o_lon, o_lat))
-    # ETOPO triangles all within a model grid's cover go
-    out = np.ones(len(lon), dtype=bool)
+    # ETOPO triangles within the Norkyst mesh or all within TOPAZ's cover go
+    drop = norkyst_faces(lon, lat, faces)
     for cover in covers:
-        out &= ~cover(lon, lat)
-    parts.append((lon, lat, height, faces[out[faces].any(axis=1)]))
+        drop |= cover(lon, lat)[faces].all(axis=1)
+    parts.append((lon, lat, height, faces[~drop]))
     if coast is not None:  # the coast's land everywhere, the models only for the seafloor
         parts = [(lon, lat, height, faces)]
     offsets = np.cumsum([0] + [len(p[0]) for p in parts[:-1]])

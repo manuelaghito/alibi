@@ -5345,7 +5345,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     try:
         lon, lat, depth, faces, coarse_index, land_faces = viewer_io.build_seafloor_surface(
             land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, with_index=True, with_land_faces=True)
-        sea_grid = (lon, lat, depth, faces, land_faces)
+        sea_grid = (lon, lat, depth, faces, land_faces, coarse_index)
         # drawn with the cells' corners: the seafloor meets the land squares (no cones under small islands)
         lon, lat, depth, faces, coarse_index = viewer_io.seafloor_coast_mesh(lon, lat, depth, coarse_index)
         row, col = to_display_xy(lon, lat, projection)
