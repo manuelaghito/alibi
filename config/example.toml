@@ -27,4 +27,4 @@ concentration = "auto"  # the viewer's concentration caches: "output" (next to t
                         # (in dir), or "auto": local when the run's folder is on a network filesystem
 
 [land]
-coarse_around_deg = 40  # coarse GSHHG land this far (great circle) around the particles, max 170; 0: none
+coarse_around_deg = 20  # coarse GSHHG land this far (great circle) around the particles, max 170; 0: none

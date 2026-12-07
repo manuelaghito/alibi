@@ -198,7 +198,7 @@ hidden layers to switch on in the layer list (hidden at start: Window menu > lay
   to compare with the filled land.
 
 These cover the particles' area plus 1 degree. Beyond it, **land (GSHHG, coarse)** shows GSHHG
-simplified to ~3 km, cut in a circle 40 degrees around the particles (`[land] coarse_around_deg` in the
+simplified to ~3 km, cut in a circle 20 degrees around the particles (`[land] coarse_around_deg` in the
 config: 90 is a hemisphere, at most 170, where the far side is much stretched; 0 for none), so the map
 does not end when zoomed out; it is drawn only, the land tests use the detailed land. Built in a few
 seconds the first time for a region (~20 s for a hemisphere), then read from the cache folder.
