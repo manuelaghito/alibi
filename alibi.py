@@ -1333,7 +1333,7 @@ def parse_args():
     p.add_argument("--3d", dest="three_d", type=float, nargs="?", const=0.0, default=None, metavar="EXAG",
                    help="3D view (napari's 2D/3D button): particles at their depth over the seafloor "
                         "(Norkyst's, else ETOPO1's), depth exaggerated EXAG times (default: auto, the depth "
-                        "range at 5%% of the width, at most 100; adjustable in the 3D panel). Clicks, "
+                        "range at 5%% of the width, at most 50; adjustable in the 3D panel). Clicks, "
                         "drawing and the other layers stay as in 2D, in the surface plane. Without "
                         "--3d, it is built at the first press of napari's 2D/3D button instead of at start.")
     p.add_argument("--show-bathymetry", action="store_true",
@@ -5403,7 +5403,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         r0, r1, c0, c1 = frames.disp_extent
         extent_m = max(r1 - r0, c1 - c0) * m_per_unit
         deep_m = max(float(np.nanmax(-np.asarray(frames.extra["z"]))), 1.0)
-    exag = args.three_d or float(np.clip(round(0.05 * extent_m / deep_m), 1, 100))  # shallow runs: not 10000s
+    exag = args.three_d or float(np.clip(round(0.05 * extent_m / deep_m), 1, 50))  # shallow runs: not 10000s
     log(f"3D: vertical exaggeration {exag:g} (extent {extent_m / 1000:.0f} km, deep {deep_m:.0f} m)")
 
     panel = QWidget()
