@@ -648,6 +648,21 @@ _LIST_NOW = {}  # id(layer) -> add it to the layer list now
 list_when_used.now = lambda layer: _LIST_NOW[id(layer)]()
 
 
+def set_shapes_data(layer, shapes, shape_type):
+    """layer.data = (shapes, shape_type), also in 3D: napari's Shapes (0.10 too) makes new shapes with the
+    viewer's displayed dimensions, 3, which a 2D layer's vertices do not fit (its redraw takes the smaller
+    of those and the layer's ndim), so meanwhile it is given the layer's ndim"""
+    import dataclasses
+    holder = getattr(layer, "_slicing_state", layer)  # napari >= 0.6 keeps the slice input there
+    shown = holder._slice_input
+    if shown.ndisplay > layer.ndim:
+        holder._slice_input = dataclasses.replace(shown, ndisplay=layer.ndim)
+    try:
+        layer.data = (shapes, [shape_type] * len(shapes))
+    finally:
+        holder._slice_input = shown
+
+
 _CANVAS_STATUS = {}  # id(viewer) -> {line key: text}
 _CANVAS_STATUS_HIDDEN = set()  # id(viewer) while Zen hides the box
 
@@ -820,6 +835,24 @@ LAND_LAYER_NAMES = {"norkyst": "land (Norkyst)", "model": "land (model)", "gshhg
 COARSE_LAND_NAME = "land (GSHHG, coarse)"  # around the detailed land, for the view zoomed out
 
 
+def clip_land(mesh, bounds, margin_deg):
+    """a land mesh (vertices as lat, lon) with only the faces that have a vertex in bounds + margin_deg, the
+    hole of the coarse land: a curvilinear grid's land (TOPAZ5, Norkyst) taken by index ranges reaches far
+    beyond the box"""
+    vertices, faces, values = mesh
+    return vertices, clip_faces(vertices[:, 0], vertices[:, 1], faces, bounds, margin_deg), values
+
+
+def clip_faces(lat, lon, faces, bounds, margin_deg):
+    """the faces with a vertex in bounds + margin_deg (see clip_land)"""
+    if not len(faces):
+        return faces
+    lat_min, lat_max, lon_min, lon_max = bounds
+    inside = ((lat >= lat_min - margin_deg) & (lat <= lat_max + margin_deg)
+              & (lon >= lon_min - margin_deg) & (lon <= lon_max + margin_deg))
+    return faces[inside[faces].any(axis=1)]
+
+
 def all_land_names():
     """Names of every land layer the viewer makes (both coastlines, whichever is current)"""
     coastlines = [f"land ({name})" for name in viewer_io.COASTLINE_NAMES.values()]
@@ -858,6 +891,7 @@ SEDIMENT_CONCENTRATION_UNITS = "μg/kg d.w."
 
 
 class ConcentrationColorbarWidget(QWidget):
+    compound = ""  # the run's chemical, in each bar's title
     """Mirrors what's ACTUALLY on screen for each visible concentration
     layer, including live edits -- a colorbar built once from a fixed
     norm/colormap (the first version of this widget) goes stale the
@@ -1008,7 +1042,7 @@ class ConcentrationColorbarWidget(QWidget):
             cb.set_ticks(tick_pos)
             cb.set_ticklabels([f"{_conc_value(t):.3g}" for t in tick_pos])
             cb.ax.tick_params(labelsize=7)
-            ax.set_title(f"{label} [{units}]", fontsize=8, pad=6)
+            ax.set_title(f"{self.compound + ', ' if self.compound else ''}{label} [{units}]", fontsize=8, pad=6)
             marker_value = self._marker.get(role)
             if marker_value is not None:
                 log_val = float(_conc_display(marker_value))
@@ -2420,7 +2454,7 @@ class ViewControl(QWidget):
     inspector panels. bind() connects each one; an unbound one stays greyed out."""
 
     ROWS = (("Playback", "Color by", "Filter"), ("Concentration", "Transect", "Inspector"),
-            ("3D", "Particles", "Trajectories"))
+            ("Mass",), ("3D", "Particles", "Trajectories"))
     TIPS = {"Playback": "The Playback panel: time slider, play, speed",
             "Color by": "The Color by panel: colour the particles by a variable",
             "Filter": "The Filter panel: filters on variables (depth: z), start and passing areas",
@@ -2431,7 +2465,9 @@ class ViewControl(QWidget):
                   "Up/Down tilt",
             "Trajectories": "The paths of the filtered particles (Filter panel), at most the number below",
             "Transect": "The Transect panel: particles and concentration along a line drawn on the map",
-            "Inspector": "The Particle inspector: a clicked particle's variables over time"}
+            "Inspector": "The Particle inspector: a clicked particle's variables over time",
+            "Mass": "The Mass panel: the mass in each specie (dissolved, SPM, sediment...) over time, and "
+                    "the degraded and volatilized mass. Runs with species only (ChemicalDrift)"}
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3699,7 +3735,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         state["hide_others"] = state["others"] == "hidden"
 
         if len(rows_arr) == 0:
-            path_layer.data = []
+            set_shapes_data(path_layer, [], "path")
             with start_layer.events.data.blocker():
                 start_layer.data = np.empty((0, 2))
             state["path_rows"] = []
@@ -3763,7 +3799,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
             # same assignment (supported via extract_shape_type's
             # (data, shape_type) tuple form) sidesteps that fallback
             # entirely -- no window where the wrong type is ever used.
-            path_layer.data = (paths, ["path"] * len(paths))
+            set_shapes_data(path_layer, paths, "path")
             # start_layer.data/.properties MUST land together, atomically --
             # confirmed real crash (IndexError in TextManager.view_text ->
             # Segmentation fault): .data's setter can trigger a Qt paint
@@ -5544,6 +5580,10 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         lon, lat, height, faces, outer_sea = viewer_io.build_land_relief(
             land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, sea_grid=sea_grid, outer_grid=outer_grid,
             coast=viewer_io.roaring_landmask() if land == "gshhg" else None)
+        faces = clip_faces(lat, lon, faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)  # as the 2D land
+        if outer_sea is not None:
+            outer_sea = (*outer_sea[:3], clip_faces(outer_sea[1], outer_sea[0], outer_sea[3], land_bounds,
+                                                    LAND_BOUNDS_MARGIN_DEG), *outer_sea[4:])
         if outer_sea is not None and len(outer_sea[3]):
             o_row, o_col = to_display_xy(outer_sea[0], outer_sea[1], projection)
             limits = tuple(seafloor.contrast_limits)
@@ -6029,8 +6069,143 @@ class _StepBox(QWidget):
         self._set(value, notify=True)
 
 
+# ChemicalDrift's species as shown (name_species keeps the names of the radionuclide module it comes from)
+SPECIE_LABELS = {"LMM": "dissolved", "Humic colloid": "DOC", "Particle reversible": "SPM",
+                 "Particle slowly reversible": "SPM, slowly reversible", "Sediment reversible": "sediment",
+                 "Sediment slowly reversible": "sediment, slowly reversible"}
+SPECIE_COLORS = {"LMM": "midnightblue", "Humic colloid": "royalblue", "Particle reversible": "palegreen",
+                 "Particle slowly reversible": "seagreen", "Sediment reversible": "orange",
+                 "Sediment slowly reversible": "saddlebrown"}  # as ChemicalDrift's plot_mass
+REMOVED_MASS = {"mass_degraded": ("degraded", "0.55"), "mass_volatilized": ("volatilized", "0.8")}
+
+
+def _setup_mass(frames, add_dock, input_path, cache_params, name_species, units, compound=""):
+    """Mass panel (runs with species, e.g. ChemicalDrift): the mass in each specie over time, stacked, and
+    the degraded and volatilized mass on top; a line at the current frame and its numbers below. Computed
+    the first time the panel is shown, on a thread, and cached like the concentration maps.
+    Returns update(t_index), with .dock"""
+    removed = [v for v in REMOVED_MASS if v in frames._ds.variables]
+    panel = QWidget()
+    layout = QVBoxLayout(panel)
+    figure = Figure(figsize=(5, 3), layout="constrained")
+    canvas = FigureCanvasQTAgg(figure)
+    canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+    layout.addWidget(canvas)
+    status = QLabel("")
+    status.setWordWrap(True)
+    layout.addWidget(status)
+    dock = add_dock(panel, name="Mass", area="right", visible=False)
+    state = {"sums": None, "started": False, "t_index": 0, "line": None, "progress": 0.0}
+    done = queue.Queue()
+    times = np.asarray(frames.time).astype("datetime64[ns]")
+    path = viewer_io.concentration_cache_path(input_path, "mass", dict(cache_params, removed=removed))
+
+    def _scale(values):
+        """(factor, unit) so that the largest of values is shown in a readable unit"""
+        top = float(np.nanmax(values)) if np.size(values) else 0.0
+        if units == "ug":
+            for f, u in ((1e-9, "kg"), (1e-6, "g"), (1e-3, "mg")):
+                if top * f >= 1:
+                    return f, u
+        return 1.0, units
+
+    def _start():
+        if state["started"]:
+            return
+        state["started"] = True
+        cached = viewer_io.load_concentration_cache(path, input_path)
+        if cached is not None:
+            done.put({k: cached[k] for k in ["mass"] + removed})
+            return
+
+        def work():  # the species first, shown while the removed mass (slower to read) is summed
+            try:
+                with frames._load_lock:
+                    state["pass"] = "the species"
+                    sums = frames.mass_by_specie(len(name_species),
+                                                 progress=lambda f: state.__setitem__("progress", f))
+                    if removed:
+                        done.put(dict(sums, **{v: np.zeros(len(times)) for v in removed}, partial=True))
+                        state["pass"], state["progress"] = " and ".join(REMOVED_MASS[v][0] for v in removed), 0.0
+                        sums.update(frames.mass_by_specie(0, removed,
+                                                          progress=lambda f: state.__setitem__("progress", f)))
+                viewer_io.save_concentration_cache(path, **sums)
+                done.put(sums)
+            except Exception as err:
+                done.put(err)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _poll():
+        try:
+            result = done.get_nowait()
+        except queue.Empty:
+            text = f"Summing {state.get('pass', 'the mass')} over the particles… {100 * state['progress']:.0f} %"
+            if state["sums"] is None:
+                status.setText(text)
+            else:
+                state["pending"] = text
+                update(state["t_index"])
+            QTimer.singleShot(300, _poll)
+            return
+        if isinstance(result, Exception):
+            status.setText(f"Mass failed: {result}")
+            return
+        partial = result.pop("partial", False)
+        state["sums"], state["pending"] = result, None
+        _plot()
+        update(state["t_index"])
+        if partial:
+            QTimer.singleShot(300, _poll)
+
+    def _plot():
+        sums = state["sums"]
+        shown = [k for k in range(len(name_species)) if np.nanmax(sums["mass"][k]) > 0]
+        rem = [v for v in removed if np.nanmax(sums[v]) > 0]
+        f, unit = _scale(sums["mass"].sum(axis=0) + sum(sums[v] for v in rem))
+        figure.clear()
+        ax = figure.add_subplot()
+        ax.stackplot(times, *[sums["mass"][k] * f for k in shown], *[sums[v] * f for v in rem],
+                     labels=[SPECIE_LABELS.get(name_species[k], name_species[k]) for k in shown]
+                     + [REMOVED_MASS[v][0] for v in rem],
+                     colors=[SPECIE_COLORS.get(name_species[k], f"C{k}") for k in shown]
+                     + [REMOVED_MASS[v][1] for v in rem])
+        ax.set_ylabel(f"mass ({unit})")
+        if compound:
+            ax.set_title(compound, fontsize=9)
+        ax.set_xlim(times[0], times[-1])
+        ax.xaxis.set_major_formatter(mdates.ConciseDateFormatter(ax.xaxis.get_major_locator()))
+        ax.legend(loc="upper left", fontsize="small")
+        state["line"] = ax.axvline(times[0], color="k", lw=1)
+        state["shown"], state["rem"], state["scale"] = shown, rem, (f, unit)
+
+    def update(t_index):
+        state["t_index"] = t_index
+        if not dock.isVisible() or state["sums"] is None:
+            return
+        sums, (f, unit) = state["sums"], state["scale"]
+        state["line"].set_xdata([times[t_index]] * 2)
+        canvas.draw_idle()
+        total = sum(sums["mass"][k][t_index] for k in state["shown"])
+        parts = [f"{SPECIE_LABELS.get(name_species[k], name_species[k])} {sums['mass'][k][t_index] * f:.3g}"
+                 + (f" ({100 * sums['mass'][k][t_index] / total:.0f} %)" if total > 0 else "")
+                 for k in state["shown"]]
+        parts += [f"{REMOVED_MASS[v][0]} {sums[v][t_index] * f:.3g}" for v in state["rem"]]
+        status.setText(f"{str(times[t_index])[:16]}, {unit}: " + ", ".join(parts)
+                       + (f"\n{state['pending']}" if state.get("pending") else ""))
+
+    def _shown(visible):
+        if visible and not state["started"]:
+            _start()
+            QTimer.singleShot(0, _poll)
+        elif visible:
+            update(state["t_index"])
+    dock.visibilityChanged.connect(_shown)
+    update.dock = dock
+    return update
+
+
 def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, get_current_t_index,
-                    add_dock, time_labels, name_species, conc_period, get_filters, width_km=2.0):
+                    add_dock, time_labels, name_species, conc_period, get_filters, width_km=2.0, compound=""):
     """Transect panel: a line drawn on the map (a napari path; its points can be dragged) and, within a band
     around it, the particles at their distance along the line and their depth, and their water concentration
     (weight per m3 of water, this frame or the mean over the viewer's period), over the seafloor.
@@ -6137,10 +6312,9 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         for k in range(len(xy) - 1):
             a, d = xy[k], xy[k + 1] - xy[k]
             t = ((px - a[0]) * d[0] + (py - a[1]) * d[1]) / (d @ d)
-            off = ((t < 0) & (k > 0)) | ((t > 1) & (k < last))  # beyond an inner end: the next segment's
-            tc = np.clip(t, 0.0, 1.0)
+            tc = np.clip(t, 0.0, 1.0)  # beyond an inner end: the distance to the bend (the band's round corner)
             dist = np.hypot(px - a[0] - tc * d[0], py - a[1] - tc * d[1])
-            better = (dist < across) & ~off & (t >= 0 if k == 0 else True) & (t <= 1 if k == last else True)
+            better = (dist < across) & (t >= 0 if k == 0 else True) & (t <= 1 if k == last else True)
             across[better] = dist[better]
             along[better] = cum[k] + tc[better] * np.sqrt(d @ d)
         return along, across
@@ -6154,15 +6328,35 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         band_layer.data = []
         if geom is None:
             return
-        polys = []
-        for a, b in zip(geom["xy"][:-1], geom["xy"][1:]):
-            d = b - a
-            n = np.array([-d[1], d[0]]) / np.hypot(*d) * half
-            e = np.linspace(0.0, 1.0, 20)[:, None]
-            ring = np.vstack([a + n + e * d, b - n - e * d])
-            r_lon, r_lat = geom["to_m"].transform(ring[:, 0], ring[:, 1], direction="INVERSE")
-            polys.append(np.column_stack(to_display_xy(r_lon, r_lat, projection)))
-        band_layer.add_polygons(polys)
+        ring = _band_ring(geom["xy"], half)
+        # ~200 points along the outline, so it follows the map projection
+        seg = np.hypot(*np.diff(ring, axis=0).T)
+        step = max(np.sum(seg) / 200, 1e-9)
+        ring = np.vstack([ring[k] + np.linspace(0.0, 1.0, max(int(np.ceil(seg[k] / step)), 1), endpoint=False)[:, None]
+                          * (ring[k + 1] - ring[k]) for k in range(len(seg))] + [ring[-1:]])
+        r_lon, r_lat = geom["to_m"].transform(ring[:, 0], ring[:, 1], direction="INVERSE")
+        band_layer.add_polygons([np.column_stack(to_display_xy(r_lon, r_lat, projection))])
+
+    def _band_ring(xy, half):
+        """outline of the points within half of the line (m): round on the outside of a bend,
+        a corner on the inside, flat at the two ends; closed"""
+        d = np.diff(xy, axis=0)
+        n = np.column_stack([-d[:, 1], d[:, 0]]) / np.hypot(*d.T)[:, None]  # left normals
+        sides = []
+        for s in (1.0, -1.0):
+            pts = [xy[0] + s * half * n[0]]
+            for k in range(1, len(xy) - 1):
+                na, nb = s * n[k - 1], s * n[k]
+                if s * (d[k - 1, 0] * d[k, 1] - d[k - 1, 1] * d[k, 0]) > 0:  # inside of the bend: the edges meet
+                    pts.append(xy[k] + half * (na + nb) / max(1.0 + na @ nb, 0.25))
+                else:
+                    a0 = np.arctan2(na[1], na[0])
+                    da = (np.arctan2(nb[1], nb[0]) - a0 + np.pi) % (2 * np.pi) - np.pi
+                    a = a0 + np.linspace(0.0, da, max(int(abs(da) / 0.15), 1) + 1)
+                    pts.extend(xy[k] + half * np.column_stack([np.cos(a), np.sin(a)]))
+            pts.append(xy[-1] + s * half * n[-1])
+            sides.append(np.array(pts))
+        return np.vstack([sides[0], sides[1][::-1], sides[0][:1]])
 
     viewer.dims.events.ndisplay.connect(
         lambda event: QTimer.singleShot(0, _draw_band) if viewer.dims.ndisplay == 2 and state.get("band_pending") else None)
@@ -6286,7 +6480,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             canvas.draw_idle()
             return
         show = show_box.currentText()
-        title = [time_labels[t_index]]
+        title = [p for p in (compound, time_labels[t_index]) if p]
         if show in ("concentration", "both"):
             x_km, z_edges, conc, label = _conc_section(t_index)
             top = np.nanmax(conc) if np.isfinite(conc).any() else 0.0
@@ -6827,7 +7021,10 @@ def main():
             land = "gshhg"
 
     def build_land(kind, grid_file):
-        """(vertices, faces, values) of one land backdrop"""
+        """(vertices, faces, values) of one land backdrop, within the coarse land's hole"""
+        return clip_land(_build_land(kind, grid_file), land_bounds, LAND_BOUNDS_MARGIN_DEG)
+
+    def _build_land(kind, grid_file):
         if kind == "norkyst":
             return viewer_io.build_land_mesh(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG)
         if kind == "topaz5":
@@ -6846,7 +7043,8 @@ def main():
     # runs apart; the parent directory (skip_2023-<stamp>-...) is the
     # actual identifying info.
     viewer = napari.Viewer(
-        title=f"alibi -- {args.input.resolve().parent.name}/{args.input.name}"
+        title=" -- ".join(p for p in ("alibi", viewer_io.compound_name(ds),
+                                       f"{args.input.resolve().parent.name}/{args.input.name}") if p)
     )
     window_menu = viewer.window.window_menu  # our docks get a show/hide entry there too
     our_docks = []
@@ -6907,8 +7105,15 @@ def main():
     coarse_deg = coarse_land_deg(args)
     if coarse_deg > 0:
         try:
+            # inside the box too where the detailed land's grids do not reach (e.g. beyond TOPAZ5's corner)
+            try:
+                covered = viewer_io.detailed_grid_rings({"norkyst": ("norkyst", "topaz5"),
+                                                         "topaz5": ("topaz5",)}.get(land, ())) or None
+            except Exception as err:
+                log(f"Coarse land: the whole box left to the detailed land ({type(err).__name__}: {err})")
+                covered = None
             coarse = viewer_io.build_coarse_land_mesh(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG,
-                                                      around_deg=coarse_deg)
+                                                      around_deg=coarse_deg, covered=covered)
             if coarse is not None and len(coarse[1]):
                 xy = np.column_stack(to_display_xy(coarse[0][:, 1], coarse[0][:, 0], projection))
                 # no unplaced points, and with --projection latlon no triangles across the date line (in an
@@ -6939,9 +7144,8 @@ def main():
     try:
         if land != "norkyst":
             raise RuntimeError(f"land backdrop is {land}")
-        topaz_vertices, topaz_faces, topaz_values = viewer_io.build_topaz_land_mesh(
-            land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG
-        )
+        topaz_vertices, topaz_faces, topaz_values = clip_land(viewer_io.build_topaz_land_mesh(
+            land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG), land_bounds, LAND_BOUNDS_MARGIN_DEG)
         topaz_mesh_vertices = np.column_stack(
             to_display_xy(topaz_vertices[:, 1], topaz_vertices[:, 0], projection)
         )
@@ -7417,6 +7621,7 @@ def main():
         if colorbar_widget is not None:
             colorbar_widget.set_groups(groups)
             return
+        ConcentrationColorbarWidget.compound = viewer_io.compound_name(ds)
         colorbar_widget = ConcentrationColorbarWidget(viewer, groups)
         # Docked into the existing left panel, alongside Playback/Color by
         # (requested -- a separate bottom dock took up too much vertical
@@ -7870,8 +8075,8 @@ def main():
                     if progress is not None:
                         progress(1.0, f"building {name}")
                     try:
-                        meshes[name] = (viewer_io.build_topaz_land_mesh(
-                            land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG)
+                        meshes[name] = (clip_land(viewer_io.build_topaz_land_mesh(
+                            land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG), land_bounds, LAND_BOUNDS_MARGIN_DEG)
                             if name == "land (TOPAZ5 beyond Norkyst)" else build_land(kind, settings["grid_file"]))
                     except Exception as err:
                         log(f"{name} skipped ({type(err).__name__}: {err})")
@@ -8276,10 +8481,19 @@ def main():
             lambda event: view_control.sync() if viewer.dims.ndisplay == 3 else None)
     update_transect = _setup_transect(viewer, frames, projection, points_layer, get_current_rows,
                                       get_current_t_index, add_dock, time_labels, viewer_io.species_names(ds),
-                                      args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter()))
+                                      args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter()),
+                                      compound=viewer_io.compound_name(ds))
     update_frame.after.append(update_transect)
     for _name, _dock in (("Transect", update_transect.dock), ("Inspector", inspector_dock)):
         bind_dock(_name, _dock)
+    if {"specie", "name_species"} <= set(ds.variables) and viewer_io.particle_weight(ds)[0] == "mass":
+        update_mass = _setup_mass(frames, add_dock, args.input,
+                                  {"n_times": len(frames.time), "t0": str(frames.time[0]), "t1": str(frames.time[-1]),
+                                   "n_rows": frames.lon.shape[0], **getattr(args, "subset_key", {})},
+                                  viewer_io.species_names(ds), viewer_io.particle_weight(ds)[2],
+                                  viewer_io.compound_name(ds))
+        update_frame.after.append(update_mass)
+        bind_dock("Mass", update_mass.dock)
     # the 3D button's label: 2D once the 3D view is there (built and switched), not at the click
     switched_3d = []
 

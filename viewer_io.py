@@ -97,6 +97,11 @@ def weight_name(ds: xr.Dataset) -> str:
 _SPECIES_CACHE = {}
 
 
+def compound_name(ds: xr.Dataset) -> str:
+    """the chemical of a ChemicalDrift run (its config chemical:compound), else an empty string"""
+    return str(ds.attrs.get("config_chemical:compound") or "")
+
+
 def species_names(ds: xr.Dataset) -> list:
     """Species names indexed by `specie`: the file's own name_species, else
     rebuilt by creating the model (opendrift_module/opendrift_class
@@ -952,6 +957,29 @@ class PerFrameParticles:
                 lo, hi = np.nanmin([lo, np.nanmin(arr)]), np.nanmax([hi, np.nanmax(arr)])
         return float(lo), float(hi)
 
+    def mass_by_specie(self, n_species: int, removed=(), progress=None) -> dict:
+        """{"mass": the weight summed over the particles of each specie at each output time,
+        (n_species, n_times)} (none with n_species 0) and each of `removed` (e.g. mass_degraded) summed
+        over all particles, (n_times,); from the file in blocks of rows. progress(fraction) after each block"""
+        n_rows, n_t = self.lon.shape
+        weight_var, factor, _ = particle_weight(self._ds)
+        factor = factor if weight_var == "mass" else 1.0  # removed mass of a thinned subset, as its mass
+        out = {"mass": np.zeros((n_species, n_t))} if n_species else {}
+        out.update({v: np.zeros(n_t) for v in removed})
+        step = max(1, 20_000_000 // n_t)
+        for i in range(0, n_rows, step):
+            rows = slice(i, i + step)
+            if n_species:
+                mass, specie = self._values("mass", rows=rows), self._values("specie", rows=rows)
+                ok = np.isfinite(mass) & (specie >= 0) & (specie < n_species)
+                index = specie[ok].astype(np.int64) * n_t + np.broadcast_to(np.arange(n_t), mass.shape)[ok]
+                out["mass"] += np.bincount(index, weights=mass[ok], minlength=n_species * n_t).reshape(n_species, n_t)
+            for v in removed:
+                out[v] += np.nansum(self._values(v, rows=rows), axis=0) * factor
+            if progress is not None:
+                progress(min(i + step, n_rows) / n_rows)
+        return out
+
     def load_if_fits(self, var: str) -> bool:
         """ensure_loaded, only when var for every particle and time fits in 40 % of the free memory (room
         left for the rest of the viewer)"""
@@ -1658,11 +1686,48 @@ def build_land_mesh(bounds: tuple = None, *, margin_deg: float = 0.0) -> tuple:
     of cells is dropped -- see _quad_mesh_geometry) -- each cell gets its
     own unshared vertices so it renders as one flat color.
     """
-    lat_sub, lon_sub, mask_sub, _h_sub, _i0, _i1, _j0, _j1, _edge_sub = _crop_native_grid(bounds, margin_deg)
+    lat_sub, lon_sub, mask_sub, _h_sub, i0, i1, j0, j1, _edge_sub = _crop_native_grid(bounds, margin_deg)
     vertices, _faces, n_quads, interior_shape = _quad_mesh_geometry(lat_sub, lon_sub)
 
     mask_interior = mask_sub[1:-1, 1:-1]  # cells with all 4 corners available, shape interior_shape
-    return _land_quads_only(vertices, (mask_interior < 0.5).ravel())
+    land = (mask_interior < 0.5) & ~_norkyst_missing_sea()[i0:i1, j0:j1][1:-1, 1:-1]
+    return _land_quads_only(vertices, land.ravel())
+
+
+NORKYST_MISSING_SEA_CELLS = 10000  # a land area of Norkyst's grid this large that GSHHG has as sea is not modelled
+_NORKYST_MISSING_SEA: list = [None]
+
+
+def _norkyst_missing_sea():
+    """Norkyst's native grid cells that are land only because Norkyst leaves the sea out (the Gulf of
+    Bothnia): connected areas of more than NORKYST_MISSING_SEA_CELLS cells that GSHHG has as sea"""
+    if _NORKYST_MISSING_SEA[0] is not None:
+        return _NORKYST_MISSING_SEA[0]
+    grid_path = _norkyst_grid_path()
+    key = hashlib.sha1(json.dumps([os.path.abspath(grid_path), os.path.getmtime(grid_path),
+                                   NORKYST_MISSING_SEA_CELLS]).encode()).hexdigest()[:12]
+    path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), f"norkyst_missing_sea_{key}.npz")
+    if os.path.exists(path):
+        with np.load(path) as cached:
+            _NORKYST_MISSING_SEA[0] = np.unpackbits(cached["bits"])[:np.prod(cached["shape"])].reshape(
+                cached["shape"]).astype(bool)
+    else:
+        from scipy import ndimage
+        with xr.open_dataset(grid_path) as grid_ds:
+            lat, lon, mask = (grid_ds[v].values for v in ("lat_rho", "lon_rho", "mask_rho"))
+        from roaring_landmask import RoaringLandmask
+        gshhg = RoaringLandmask.new_with_provider(_landmask_provider("gshhg"))
+        sea = ~gshhg.contains_many(lon.ravel().astype(float), lat.ravel().astype(float)).reshape(lat.shape)
+        labels, _ = ndimage.label((mask < 0.5) & sea)
+        sizes = np.bincount(labels.ravel())
+        big = np.flatnonzero(sizes > NORKYST_MISSING_SEA_CELLS)
+        _NORKYST_MISSING_SEA[0] = np.isin(labels, big[big > 0])
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            np.savez(path, bits=np.packbits(_NORKYST_MISSING_SEA[0]), shape=lat.shape)
+        except OSError as err:
+            MESSAGE(f"Norkyst's missing sea not cached ({err})")
+    return _NORKYST_MISSING_SEA[0]
 
 
 def _land_mesh_from_corners(lon_corner, lat_corner, land) -> tuple:
@@ -1750,14 +1815,59 @@ COARSE_LAND_TOLERANCE_DEG = 0.03  # the coarse land's coastline simplified to ~3
 COARSE_LAND_CIRCLE_FROM_DEG = 45.0  # coarse land this far around or more: a circle, not a lon/lat box
 
 
-def build_coarse_land_mesh(bounds: tuple, *, margin_deg: float = 0.0, around_deg: float = 10.0):
+def detailed_grid_rings(kinds) -> list:
+    """(lat, lon) outlines of the grids of the detailed land kinds ("norkyst", "topaz5"; others: none)"""
+    rings = []
+    for kind in kinds:
+        if kind == "norkyst":
+            with xr.open_dataset(_norkyst_grid_path()) as grid_ds:
+                rings.append(_grid_perimeter(grid_ds["lat_rho"].values, grid_ds["lon_rho"].values))
+        elif kind == "topaz5":
+            lat_r, lon_r, _ = _load_topaz_grid()
+            rings.append(_grid_perimeter(lat_r, lon_r))
+    return rings
+
+
+COVERED_INSET_M = 20e3  # the coarse land reaches this far into the detailed grids, past the cells' steps
+
+
+def _detailed_area(hole: tuple, covered, step_deg: float = 0.1):
+    """the part of the lon/lat box hole (lat0, lat1, lon0, lon1) that the detailed land draws: all of it,
+    or with covered ((lat, lon) grid outlines, northern grids) the cells of step_deg in it whose centre
+    one of them covers, COVERED_INSET_M in from their edge (tested in a north polar stereographic
+    projection, where they do not wrap)"""
+    import shapely
+    box = shapely.box(hole[2], hole[0], hole[3], hole[1])
+    if covered is None:
+        return box
+    from pyproj import Transformer
+    to_xy = Transformer.from_crs("EPSG:4326", "+proj=stere +lat_0=90 +lat_ts=70 +lon_0=0 +datum=WGS84",
+                                 always_xy=True)
+    grids = shapely.union_all([shapely.Polygon(np.column_stack(to_xy.transform(lon, lat))).buffer(0)
+                               for lat, lon in covered]).buffer(-COVERED_INSET_M)
+    lats = np.arange(hole[0], hole[1], step_deg) + step_deg / 2
+    lons = np.arange(hole[2], hole[3], step_deg) + step_deg / 2
+    lon2d, lat2d = np.meshgrid(lons, lats)
+    inside = shapely.contains_xy(grids, *to_xy.transform(lon2d, lat2d))
+    # the uncovered cells, a box per run of them along each row
+    runs = []
+    for i, row in enumerate(~inside):
+        edges = np.flatnonzero(np.diff(np.r_[0, row.astype(np.int8), 0]))
+        for j0, j1 in zip(edges[::2], edges[1::2]):
+            runs.append(shapely.box(lons[j0] - step_deg / 2, lats[i] - step_deg / 2,
+                                    lons[j1 - 1] + step_deg / 2, lats[i] + step_deg / 2))
+    return shapely.difference(box, shapely.union_all(runs)) if runs else box
+
+
+def build_coarse_land_mesh(bounds: tuple, *, margin_deg: float = 0.0, around_deg: float = 10.0, covered=None):
     """GSHHG land simplified to ~3 km in a lon/lat box around_deg beyond bounds east and west, half that
     north and south (wider than tall, as screens), with a hole
-    where the detailed land is (bounds + margin_deg): as build_land_mesh, cached in GRID_CACHE_DIR; None
+    where the detailed land is (bounds + margin_deg, only where the grids `covered` reach, see
+    _detailed_area): as build_land_mesh, cached in GRID_CACHE_DIR; None
     without shapely >= 2.1. From COARSE_LAND_CIRCLE_FROM_DEG on, a circle of around_deg around bounds'
     centre instead (a box that large is stretched far towards the poles)."""
     if around_deg >= COARSE_LAND_CIRCLE_FROM_DEG:
-        return _coarse_land_circle(bounds, margin_deg=margin_deg, around_deg=around_deg)
+        return _coarse_land_circle(bounds, margin_deg=margin_deg, around_deg=around_deg, covered=covered)
     try:
         import shapely
     except ImportError:
@@ -1767,7 +1877,8 @@ def build_coarse_land_mesh(bounds: tuple, *, margin_deg: float = 0.0, around_deg
     lat_min, lat_max, lon_min, lon_max = bounds
     hole = (lat_min - margin_deg, lat_max + margin_deg, lon_min - margin_deg, lon_max + margin_deg)
     around_deg = max(float(around_deg), 0.0)
-    params = ["box, half as tall", *[round(v, 3) for v in (*bounds, *hole, around_deg, COARSE_LAND_TOLERANCE_DEG)]]
+    params = ["box, half as tall", *[round(v, 3) for v in (*bounds, *hole, around_deg, COARSE_LAND_TOLERANCE_DEG)],
+              _rings_key(covered)]
     key = hashlib.sha1(json.dumps(params).encode()).hexdigest()[:12]
     path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), "coarse_land", f"gshhg_{key}.npz")
     if os.path.exists(path):
@@ -1787,7 +1898,7 @@ def build_coarse_land_mesh(bounds: tuple, *, margin_deg: float = 0.0, around_deg
     parts, tree = _coastline_polygons("gshhg")
     land = shapely.intersection(parts[tree.query(area)], area)
     land = shapely.simplify(land[~shapely.is_empty(land)], COARSE_LAND_TOLERANCE_DEG, preserve_topology=True)
-    land = shapely.difference(land, shapely.box(hole[2], hole[0], hole[3], hole[1]))
+    land = shapely.difference(land, _detailed_area(hole, covered))
     land = shapely.get_parts(shapely.make_valid(land[~shapely.is_empty(land)]))
     land = land[(shapely.get_type_id(land) == 3) & (shapely.area(land) > COARSE_LAND_TOLERANCE_DEG ** 2)]
     vertices, faces = np.empty((0, 2)), np.empty((0, 3), dtype=np.int32)
@@ -1807,7 +1918,16 @@ def build_coarse_land_mesh(bounds: tuple, *, margin_deg: float = 0.0, around_deg
     return vertices, faces, values
 
 
-def _coarse_land_circle(bounds: tuple, *, margin_deg: float = 0.0, around_deg: float = 90.0):
+def _rings_key(covered) -> str:
+    """a short hash of grid outlines, for a cache key ("" for none)"""
+    if covered is None:
+        return ""
+    flat = np.concatenate([np.round(np.asarray(r, dtype=float), 3).ravel() for ring in covered for r in ring]
+                          + [[COVERED_INSET_M]])
+    return hashlib.sha1(flat.tobytes()).hexdigest()[:12]
+
+
+def _coarse_land_circle(bounds: tuple, *, margin_deg: float = 0.0, around_deg: float = 90.0, covered=None):
     """GSHHG land simplified to ~3 km within around_deg (great-circle distance) of bounds' centre, cut in a
     circle in an equal-area projection centred there, with a hole where the detailed land is (bounds +
     margin_deg): as build_land_mesh, cached in GRID_CACHE_DIR; None without shapely >= 2.1"""
@@ -1822,7 +1942,7 @@ def _coarse_land_circle(bounds: tuple, *, margin_deg: float = 0.0, around_deg: f
     hole = (lat_min - margin_deg, lat_max + margin_deg, lon_min - margin_deg, lon_max + margin_deg)
     lat_c, lon_c = 0.5 * (lat_min + lat_max), 0.5 * (lon_min + lon_max)
     around_deg = min(float(around_deg), 170.0)
-    params = [round(v, 3) for v in (*hole, lat_c, lon_c, around_deg, COARSE_LAND_TOLERANCE_DEG)]
+    params = [round(v, 3) for v in (*hole, lat_c, lon_c, around_deg, COARSE_LAND_TOLERANCE_DEG)] + [_rings_key(covered)]
     key = hashlib.sha1(json.dumps(params).encode()).hexdigest()[:12]
     path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), "coarse_land", f"gshhg_{key}.npz")
     if os.path.exists(path):
@@ -1844,7 +1964,7 @@ def _coarse_land_circle(bounds: tuple, *, margin_deg: float = 0.0, around_deg: f
     land = shapely.intersection(parts[tree.query(shapely.union_all(boxes))], shapely.union_all(boxes))
     land = shapely.simplify(land[~shapely.is_empty(land)], COARSE_LAND_TOLERANCE_DEG, preserve_topology=True)
     # off: the detailed land's box, and the far side around the antipode (the projection's singular point)
-    off = [shapely.box(hole[2], hole[0], hole[3], hole[1])]
+    off = [_detailed_area(hole, covered)]
     far = min(180.0 - around_deg - 5.0, 10.0)
     if far > 0:
         lat_a, lon_a = -lat_c, lon_c + 180.0 if lon_c <= 0 else lon_c - 180.0
@@ -2013,10 +2133,12 @@ def seafloor_depth_at(lon, lat) -> np.ndarray:
     depth = np.full(lon.shape, np.nan)
     coslat = np.cos(np.radians(np.mean(lat)))
     try:
-        lat_g, lon_g, mask_g, h_g = (np.asarray(a) for a in _crop_native_grid(bounds, 0.05)[:4])
+        crop = _crop_native_grid(bounds, 0.05)
+        lat_g, lon_g, mask_g, h_g = (np.asarray(a) for a in crop[:4])
         tree = cKDTree(np.column_stack([lon_g.ravel() * coslat, lat_g.ravel()]))
         dist, idx = tree.query(np.column_stack([lon * coslat, lat]))
-        inside = dist < 0.02  # ~2 km: off the grid beyond that
+        # ~2 km: off the grid beyond that; ETOPO1 also in the sea Norkyst leaves out
+        inside = (dist < 0.02) & ~_norkyst_missing_sea()[crop[4]:crop[5], crop[6]:crop[7]].ravel()[idx]
         depth[inside] = np.where(mask_g.ravel()[idx] > 0.5, h_g.ravel()[idx], 0.0)[inside]
     except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
         print(f"seafloor: no Norkyst depth ({err})", flush=True)
@@ -2169,10 +2291,21 @@ def build_seafloor_surface(bounds: tuple = None, *, margin_deg: float = 0.0, max
     max_vertices): (lon, lat, depth, faces), depth h in m (positive down) at sea and 0 on land; with_index
     also (step, i, j), the stride and each point's row and column in the full grid; with_land_faces also
     a bool per face: every full-resolution cell under it is land (a fjord narrower than the stride is not)"""
-    lat_sub, lon_sub, mask_sub, h_sub, i0, _, j0, _ = _crop_native_grid(bounds, margin_deg)[:8]
+    lat_sub, lon_sub, mask_sub, h_sub, i0, i1, j0, j1 = _crop_native_grid(bounds, margin_deg)[:8]
+    mask_sub, h_sub = np.asarray(mask_sub), np.asarray(h_sub, dtype=np.float64)
+    missing = _norkyst_missing_sea()[i0:i1, j0:j1]
+    if missing.any():  # the sea Norkyst leaves out: ETOPO1's depth (Norkyst has 10 m there)
+        from scipy.interpolate import RegularGridInterpolator
+        m_lat, m_lon = np.asarray(lat_sub)[missing], np.asarray(lon_sub)[missing]
+        e_lat, e_lon, altitude = _etopo_heights(np.floor(m_lat.min()), np.ceil(m_lat.max()),
+                                                np.floor(m_lon.min()), np.ceil(m_lon.max()), 1)
+        etopo = RegularGridInterpolator((e_lat, e_lon), altitude.astype(np.float64), bounds_error=False,
+                                        fill_value=-10.0)
+        mask_sub, h_sub = np.where(missing, 1.0, mask_sub), h_sub.copy()
+        h_sub[missing] = np.maximum(-etopo(np.column_stack([m_lat, m_lon])), 1.0)
     step = max(1, int(np.ceil(np.sqrt(np.size(lat_sub) / max_vertices))))
     lat, lon = np.asarray(lat_sub)[::step, ::step], np.asarray(lon_sub)[::step, ::step]
-    depth = np.where(np.asarray(mask_sub)[::step, ::step] > 0.5, np.asarray(h_sub)[::step, ::step], 0.0)
+    depth = np.where(mask_sub[::step, ::step] > 0.5, h_sub[::step, ::step], 0.0)
     idx = np.arange(lat.size).reshape(lat.shape)
     a, b = idx[:-1, :-1].ravel(), idx[:-1, 1:].ravel()
     c, d = idx[1:, :-1].ravel(), idx[1:, 1:].ravel()
@@ -4642,7 +4775,7 @@ def concentration_cache_path(input_path, kind: str, params: dict) -> str:
 
 def _local_conc_cache_dir(base_dir) -> str:
     folder = hashlib.sha1(os.path.realpath(base_dir).encode()).hexdigest()[:12]
-    return os.path.join(GRID_CACHE_DIR, "concentration", f"{os.path.basename(base_dir)}_{folder}")
+    return os.path.join(GRID_CACHE_DIR, "concentration", f"{os.path.basename(base_dir)[:200]}_{folder}")
 
 
 def clear_concentration_cache(input_path) -> int:
