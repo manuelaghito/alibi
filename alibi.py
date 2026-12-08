@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import base64
 import codecs
+import collections
 import contextlib
 import datetime
 import time
@@ -36,6 +37,11 @@ import shutil
 import sys
 import threading
 from pathlib import Path
+
+_STARTED = time.time()  # for the start-up time in the "ready" line
+# Mesa's EGL warnings (e.g. "DRI3 error: Could not get DRI3 device"): harmless here, the map is drawn
+# through GLX (the "OpenGL: ..." line at start says which GPU); set EGL_LOG_LEVEL=warning to see them
+os.environ.setdefault("EGL_LOG_LEVEL", "fatal")
 
 import numpy as np
 import pyproj
@@ -291,6 +297,7 @@ WATER_COLORMAP = NapariColormap(
     mpl_colormaps["gist_earth"](np.linspace(0.0, 1.0, 256)), name="gist_earth"
 )
 SEDIMENT_COLORMAP = "red"
+CONC_COLORMAP = "plasma"  # the Concentration panel's colormap at start, for every concentration layer
 # Total-mass layers (--show-total-mass/-sea/-land) use their own colormap/
 # gamma, distinct from water/sediment concentration -- requested explicitly,
 # "turbo" (napari's own built-in name, same mpl colormap) for better
@@ -646,6 +653,20 @@ def list_when_used(viewer, layer, below=None, on_listed=None):
 
 _LIST_NOW = {}  # id(layer) -> add it to the layer list now
 list_when_used.now = lambda layer: _LIST_NOW[id(layer)]()
+
+
+def _gl_renderer(viewer):
+    """which OpenGL draws the map: the graphics card, or the processor (software, slow)"""
+    try:
+        from vispy.gloo import gl
+        viewer.window._qt_viewer.canvas.native.makeCurrent()
+        renderer = gl.glGetParameter(gl.GL_RENDERER)
+        version = gl.glGetParameter(gl.GL_VERSION)
+    except Exception as err:
+        return f"OpenGL: could not tell ({err!r})"
+    if any(k in renderer.lower() for k in ("llvmpipe", "softpipe", "swrast", "software")):
+        return f"OpenGL: {renderer} -- software, on the processor, NOT the GPU (slow 3D)"
+    return f"OpenGL: {renderer} ({version}) -- the GPU draws the map"
 
 
 def set_shapes_data(layer, shapes, shape_type):
@@ -1059,6 +1080,8 @@ class ConcentrationColorbarWidget(QWidget):
 # imported from a test script rather than run as the app.
 _LOG_FH = [None]
 _DEBUG = [False]  # --debug: every log line in the terminal too
+_VERBOSE_LOG = [False]  # --verbose-log: the detailed lines (each frame, each click) in the log file too
+_RECENT = collections.deque(maxlen=30)  # the last detailed lines left out, written before an error
 
 
 def _rss_gb() -> float:
@@ -1073,7 +1096,7 @@ def _rss_gb() -> float:
     return float("nan")
 
 
-def log(msg: str, show: bool = False) -> None:
+def log(msg: str, show: bool = False, verbose: bool = False) -> None:
     """Timestamped breadcrumb to (once _setup_crash_logging has run) a per-run
     log file, flushed immediately after every call; to stdout too with
     --debug, or show=True.
@@ -1087,14 +1110,31 @@ def log(msg: str, show: bool = False) -> None:
     crash, which is exactly what this gives: each call flushes immediately
     rather than buffering, so the log file's last lines survive even a hard
     process kill.
+
+    verbose: a detailed line (each frame, each click), in the file only with --verbose-log or --debug;
+    otherwise the last of them are written just before an error's line.
     """
     line = f"[{datetime.datetime.now().isoformat(timespec='milliseconds')}] {msg}"
     if show or _DEBUG[0] or _LOG_FH[0] is None:
         print(line, flush=True)
     fh = _LOG_FH[0]
+    if verbose and not (_VERBOSE_LOG[0] or _DEBUG[0]):
+        _RECENT.append(line)
+        fh = None
     if fh is not None:
+        if _RECENT and ("Traceback" in msg or "failed" in msg or "Error" in msg):
+            fh.write(f"(the last {len(_RECENT)} detailed lines before it; all of them with --verbose-log)\n"
+                     + "".join(r + "\n" for r in _RECENT))
+            _RECENT.clear()
         fh.write(line + "\n")
         fh.flush()
+    if _LOG_HOOKS and threading.current_thread() is threading.main_thread():
+        for hook in list(_LOG_HOOKS):
+            hook()
+
+
+SPINNER = "\u25d0\u25d3\u25d1\u25d2"  # a busy button's frames: a circle half filled, turning
+_LOG_HOOKS = []  # called at each log line on the GUI thread: a busy button's next frame while it is blocked
 
 
 def _setup_crash_logging(log_path: Path, argv: list) -> None:
@@ -1482,9 +1522,12 @@ def parse_args():
     p.add_argument("--no-local-copy", action="store_true", help=argparse.SUPPRESS)  # the default now
     p.add_argument("--tmp-dir", type=Path, default=None, help="Folder for --local-copy (default: the system's)")
     p.add_argument("--debug", action="store_true",
-                   help="Print every log line in the terminal too, and errors with napari's full "
-                        "tracebacks. Without it the terminal gets progress notes and one line per error; "
-                        "everything is in the log file either way.")
+                   help="Everything: the detailed log (as --verbose-log), every line in the terminal too, "
+                        "and errors with napari's full tracebacks. Without it the terminal gets progress "
+                        "notes and one line per error, the tracebacks being in the log file.")
+    p.add_argument("--verbose-log", action="store_true",
+                   help="The detailed log: also a line for each frame and each click (large while playing). "
+                        "Default: a light log, with the last of those lines written before an error.")
     p.add_argument("--log-file", type=Path, default=None,
                    help="Where to write the debug/crash log (breadcrumbs of what the "
                         "app was doing, plus faulthandler native-crash dumps). "
@@ -2518,6 +2561,38 @@ class ViewControl(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self._follows = []
+        self._busy = {}  # name: (label shown after the spinner, label before)
+        self._frame = 0
+        self._spin = QTimer(self)
+        self._spin.setInterval(150)
+        self._spin.timeout.connect(self._spin_step)
+
+    def busy(self, name, on, label=None):
+        """button name shows a turning spinner before label (its own by default) while on: work for it runs"""
+        btn = self.buttons[name]
+        if on:
+            before = self._busy[name][1] if name in self._busy else btn.text()
+            if not self._busy:
+                self._spin.start()
+                _LOG_HOOKS.append(self._spin_step)  # turns at each log line too, while the GUI is blocked
+            self._busy[name] = (label or before, before)
+            self._spin_step()
+        elif name in self._busy:
+            btn.setText(self._busy.pop(name)[1])
+            if not self._busy:
+                self._spin.stop()
+                _LOG_HOOKS.remove(self._spin_step)
+
+    def is_busy(self, name):
+        return name in self._busy
+
+    def _spin_step(self):
+        """each busy button's next frame, painted at once"""
+        self._frame += 1
+        for name, (label, _) in self._busy.items():
+            btn = self.buttons[name]
+            btn.setText(f"{SPINNER[self._frame % len(SPINNER)]} {label}")
+            btn.repaint()
 
     def sync(self):
         """every bound button to its view's state (after the start-up layout, which shows panels late)"""
@@ -2825,6 +2900,7 @@ class ConcentrationSettingsWidget(QWidget):
             colours.addWidget(self.log_scale, 1)
             if on_colormap is not None:
                 self.colormap = _colormap_combo(first="default")
+                self.colormap.setCurrentText(CONC_COLORMAP)  # before connecting: the layers start with it
                 self.colormap.setToolTip("Colormap of the concentration layers; default: water and sediment "
                                          "each their own. Applies at once")
                 self.colormap.currentIndexChanged.connect(
@@ -2839,6 +2915,7 @@ class ConcentrationSettingsWidget(QWidget):
         self.apply_button.setToolTip("Compute the maps with these settings (the colours apply at once)")
         self.apply_button.clicked.connect(lambda: self._abort_now() if self._running else self._start())
         self._running = False
+        self.on_busy = None  # called with True when a computation starts, False when it is over
         self._status_base, self._eta, self._size_text = "", None, ""
         row.addWidget(self.apply_button)
         self._export, self._export_dir = export, export_dir
@@ -2914,6 +2991,8 @@ class ConcentrationSettingsWidget(QWidget):
             self.status.setText("Pick at least one species.")
             return
         self._running = True
+        if self.on_busy is not None:
+            self.on_busy(True)
         self.apply_button.setText("Abort")
         self._abort.clear()
         self.progress.setRange(0, 0)  # moving to and fro until the first progress report
@@ -3063,6 +3142,8 @@ class ConcentrationSettingsWidget(QWidget):
                 _, settings, out, error = msg
                 self._timer.stop()
                 self._running = False
+                if self.on_busy is not None:
+                    self.on_busy(False)
                 self.apply_button.setText("Compute")
                 self.apply_button.setEnabled(True)
                 self.progress.setRange(0, 1000)
@@ -3087,6 +3168,8 @@ class ConcentrationSettingsWidget(QWidget):
                         box.show()
                     log(f"concentration panel: applied in {elapsed:.1f} s, RSS {_rss_gb():.1f} GB, "
                         f"free {(viewer_io.memory_available_bytes() or float('nan')) / 1e9:.1f} GB")
+                    log(f"concentration maps ready in {elapsed:.0f} s"
+                        + (" (from the cache)" if out.get("cached") else ""), show=True)
                 return
 
 
@@ -4410,7 +4493,7 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
             start_pos = np.array(event.pos)
             shift_held = "Shift" in event.modifiers
             ctrl_held = "Control" in event.modifiers
-            log(f"click handler: press, shift_held={shift_held}, ctrl_held={ctrl_held}")
+            log(f"click handler: press, shift_held={shift_held}, ctrl_held={ctrl_held}", verbose=True)
             top_n = 10**9  # all: the list shows the first "particles listed" (see _show_ranking)
             yield
             moved = False
@@ -4429,7 +4512,7 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                     moved = True
                 yield
             if moved:
-                log(f"click handler: treated as drag (shift_held={shift_held}), ignoring")
+                log(f"click handler: treated as drag (shift_held={shift_held}), ignoring", verbose=True)
                 return
 
             data_coords = points_layer.world_to_data(event.position)
@@ -4668,12 +4751,12 @@ def _make_cell_highlight_layer(viewer, vertices, projection: Projection):
     def set_cell_highlight(cell_index):
         if cell_index is None:
             if len(highlight_layer.data) > 0:
-                highlight_layer.data = []
+                set_shapes_data(highlight_layer, [], "polygon")
             return
         v00, v01, v10, v11 = mesh["vertices"][4 * cell_index: 4 * cell_index + 4]
         corners = np.array([v00, v01, v11, v10])  # walk the actual perimeter
         poly = np.column_stack(to_display_xy(corners[:, 1], corners[:, 0], projection))
-        highlight_layer.data = [poly]
+        set_shapes_data(highlight_layer, [poly], "polygon")
 
     # a new grid from the concentration panel
     set_cell_highlight.set_vertices = lambda v: mesh.update(vertices=v)
@@ -5058,6 +5141,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             f = faces[keep[faces[:, 0] // 4]]
             f = (new_index[f // 4] * 4 + f % 4).astype(np.int32)
             v = mesh_vertices.reshape(-1, 4, 2)[keep].reshape(-1, 2)
+            st["kept_mesh"] = (v, f)
             for layer in layers.values():
                 if layer is not None:
                     layer.data = (v, f, np.zeros(len(v)))
@@ -5147,12 +5231,27 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                         layer.events.visible.connect(lambda event=None: update_concentration())
                     if layer.visible and shown.get(key) != p:
                         if st.get("ready") is not None and not st["ready"][p]:
-                            # not computed yet: empty (transparent) until it is
-                            layer.vertex_values = np.full(4 * int(st["keep"].sum()), np.nan)
+                            # not computed yet: empty until it is
+                            values = np.full(int(st["keep"].sum()), np.nan)
                         else:
-                            values = np.asarray(_period_values(key, p))[st["keep"]]
-                            layer.vertex_values = np.repeat(_conc_display(values), 4)
+                            values = _conc_display(np.asarray(_period_values(key, p))[st["keep"]])
+                        _set_values(layer, values)
                         shown[key] = p
+
+        def _set_values(layer, values):
+            """the cells' values, the empty ones (NaN) left out of the mesh: drawn transparent in 2D,
+            but black in 3D (napari's lighting)"""
+            mesh = st.get("kept_mesh")
+            if mesh is None or len(mesh[0]) != 4 * len(values):
+                layer.vertex_values = np.repeat(values, 4)
+                return
+            v, f = mesh
+            filled = np.isfinite(values)
+            f = f if filled.all() else f[filled[f[:, 0] // 4]]
+            if len(f) == len(layer.faces) and np.array_equal(f, layer.faces):
+                layer.vertex_values = np.repeat(values, 4)
+            else:
+                layer.data = (v, f, np.repeat(values, 4))
 
         def _particle_filter(settings):
             """(row_mask, (var, lo, hi)) of the filters shown now when settings asks for only the
@@ -5484,6 +5583,13 @@ def _seafloor_mesh(depth, row, col, faces, m_per_unit):
 
 TRANSECT_MIN_S = 0.25  # the transect plot redrawn at most 4 times a second while playing
 
+# the 3D seafloor: light to a middle blue to deep navy, gamma < 1 so the shelf's few hundred metres get
+# more of the colours than the deep ocean's thousands
+SEA_DEPTH_COLORS = [[0.85, 0.93, 0.98, 1.0], [0.25, 0.55, 0.78, 1.0], [0.03, 0.12, 0.33, 1.0]]
+SEA_DEPTH_GAMMA = 0.4
+PARTICLES_THROUGH_OPACITY = 0.35  # 3D: the part of a particle the seafloor covers, this faint
+PATH_2D_RGBA = [0.80, 0.72, 1.0, 0.5]  # trajectories on the map: light lavender, apart from the yellow particles
+PATH_3D_RGB = (0.55, 0.0, 0.05)  # trajectories in 3D: dark red, seen on the light shelf and the deep blue
 DEPTH_TINT_RGB = np.array([0.03, 0.15, 0.40])  # deep blue: particles and trajectories fade towards it with depth
 
 
@@ -5513,9 +5619,89 @@ def coarse_land_deg(args) -> float:
 LAND_3D_COLORS = [[0.74, 0.62, 0.38, 1.0], [0.56, 0.40, 0.22, 1.0], [0.34, 0.22, 0.11, 1.0]]  # tan to dark brown
 
 
+def meshes_3d(args, land_bounds, land):
+    """the 3D view's meshes in lon/lat (no napari, no projection: safe off the GUI thread, which only adds
+    the layers): {"sea": (lon, lat, depth, faces, Norkyst index or None), "sea_grid", "topaz_sea",
+    "relief", "sea_around", "relief_around": (lon, lat, values, faces)}, None where not made"""
+    out = {}
+    with viewer_io._NETCDF_LOCK:  # netCDF/HDF5 is not thread-safe: other threads read files too
+        try:
+            lon, lat, depth, faces, index, land_faces = viewer_io.build_seafloor_surface(
+                land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, with_index=True, with_land_faces=True)
+            out["sea_grid"] = (lon, lat, depth, faces, land_faces, index)
+            # drawn with the cells' corners: the seafloor meets the land squares (no cones under small islands)
+            lon, lat, depth, faces, index = viewer_io.seafloor_coast_mesh(lon, lat, depth, index)
+            faces = clip_faces(lat, lon, faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)  # as the land
+            out["sea"] = (lon, lat, depth, faces, index)
+            log(f"3D: seafloor of {len(lon)} points, {len(faces)} faces")
+        except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
+            log(f"3D: no Norkyst seafloor ({err})")
+            try:  # elsewhere ETOPO1's (the land relief's data)
+                lon, lat, depth, faces = viewer_io.build_etopo_seafloor(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG)
+                out["sea"] = (lon, lat, depth, faces, None)
+                log(f"3D: ETOPO1 seafloor of {len(lon)} points, {len(faces)} faces")
+            except Exception as err:
+                log(f"3D: no seafloor ({err})")
+        try:
+            try:
+                outer_grid = viewer_io._load_topaz_grid()
+            except (Exception, SystemExit) as err:
+                outer_grid = None
+                log(f"3D: no TOPAZ grid beyond Norkyst ({err})")
+            lon, lat, height, faces, outer_sea = viewer_io.build_land_relief(
+                land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, sea_grid=out.get("sea_grid"), outer_grid=outer_grid,
+                coast=viewer_io.roaring_landmask() if land == "gshhg" else None)
+            out["relief"] = (lon, lat, height, clip_faces(lat, lon, faces, land_bounds, LAND_BOUNDS_MARGIN_DEG))
+            log(f"3D: land relief of {len(out['relief'][3])} faces")
+            if outer_sea is not None:
+                o_faces = clip_faces(outer_sea[1], outer_sea[0], outer_sea[3], land_bounds, LAND_BOUNDS_MARGIN_DEG)
+                if len(o_faces):
+                    out["topaz_sea"] = (*outer_sea[:3], o_faces)
+                    log(f"3D: TOPAZ seafloor of {len(o_faces)} faces beyond Norkyst")
+        except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
+            log(f"3D: no land relief ({err})")
+        # beyond the box, under the coarse land around (its box or circle): ETOPO1's seafloor and the land
+        # relief on, coarser (the relief within GSHHG's land), up to the box: triangles with a corner outside it
+        around = min(coarse_land_deg(args), 60.0)
+        around_lat = around / 2 if around < viewer_io.COARSE_LAND_CIRCLE_FROM_DEG else around  # as the coarse land
+        if around <= 0:
+            return out
+        lat_min, lat_max, lon_min, lon_max = land_bounds
+        m = LAND_BOUNDS_MARGIN_DEG
+        outer = (max(lat_min - around_lat, -89.0), min(lat_max + around_lat, 89.0),
+                 max(lon_min - around, -180.0), min(lon_max + around, 180.0))
+
+        def around_faces(lon, lat, faces):
+            within = (lat >= outer[0]) & (lat <= outer[1]) & (lon >= outer[2]) & (lon <= outer[3])
+            if around_lat == around:  # a circle around the centre (great-circle distance)
+                lat_c, lon_c = np.radians(0.5 * (lat_min + lat_max)), np.radians(0.5 * (lon_min + lon_max))
+                cos_d = (np.sin(lat_c) * np.sin(np.radians(lat))
+                         + np.cos(lat_c) * np.cos(np.radians(lat)) * np.cos(np.radians(lon) - lon_c))
+                within &= cos_d >= np.cos(np.radians(around))
+            inside = (lat >= lat_min - m) & (lat <= lat_max + m) & (lon >= lon_min - m) & (lon <= lon_max + m)
+            return faces[within[faces].all(axis=1) & ~inside[faces].all(axis=1)]
+        if "sea" in out:
+            try:
+                # everywhere: also under the land, which has holes where GSHHG has lakes
+                lon, lat, depth, faces = viewer_io.build_etopo_seafloor(outer, max_vertices=200_000, everywhere=True)
+                out["sea_around"] = (lon, lat, depth, around_faces(lon, lat, faces))
+                log(f"3D: ETOPO1 seafloor of {len(out['sea_around'][3])} faces around")
+            except Exception as err:
+                log(f"3D: no seafloor around ({err})")
+        if "relief" in out:
+            try:
+                lon, lat, height, faces, _ = viewer_io.build_land_relief(
+                    outer, step_deg=0.1, coast=viewer_io.roaring_landmask(), cache_as=viewer_io.COASTLINE)
+                out["relief_around"] = (lon, lat, height, around_faces(lon, lat, faces))
+                log(f"3D: land relief of {len(out['relief_around'][3])} faces around")
+            except Exception as err:
+                log(f"3D: no land relief around ({err})")
+    return out
+
+
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
               get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None,
-              on_switched=None, particles_wanted=lambda: True, depth_tint=None):
+              on_switched=None, particles_wanted=lambda: True, depth_tint=None, meshes=None):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
     exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
@@ -5523,112 +5709,72 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     m_per_unit = 1 / COORD_SCALE_METERS if projection.transformer is not None else 111_000 / COORD_SCALE_LATLON
     frames.ensure_loaded("z")
     layers = []
-    # drawn in front of the seafloor and land: in narrow fjords the drawn seafloor (depth 0 at the coast's
-    # corners) is shallower than the model's, and covered particles there
+    # cut by the seafloor (a particle on the bottom shows half), and a faint copy over everything: what the
+    # seafloor covers still shows, e.g. in narrow fjords, where the drawn seafloor (depth 0 at the coast's
+    # corners) is shallower than the model's
     points3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
-                                    face_color="yellow", border_width=0, blending="translucent_no_depth")
-    layers.append(points3d)
+                                    face_color="yellow", border_width=0, blending="translucent")
+    through3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D (through the seafloor)",
+                                     size=args.point_size, face_color="yellow", border_width=0,
+                                     blending="translucent_no_depth", opacity=PARTICLES_THROUGH_OPACITY)
+    layers.extend([points3d, through3d])
+    points3d.events.visible.connect(lambda event: setattr(through3d, "visible", points3d.visible))
     # the map's trajectories (a Vectors layer, which napari fails to draw in 3D) and selected paths, at the
     # particles' depth: set_paths, set_tracks
-    paths3d = napari.layers.Vectors(np.empty((0, 2, 3)), name="trajectories 3D", edge_color=[1.0, 1.0, 0.0, 0.5],
+    paths3d = napari.layers.Vectors(np.empty((0, 2, 3)), name="trajectories 3D", edge_color=[*PATH_3D_RGB, 0.6],
                                     vector_style="line", edge_width=1.0)
-    tracks3d = napari.layers.Vectors(np.empty((0, 2, 3)), name="selected path 3D", edge_color="yellow",
+    tracks3d = napari.layers.Vectors(np.empty((0, 2, 3)), name="selected path 3D", edge_color=[*PATH_3D_RGB, 1.0],
                                      vector_style="line", edge_width=1.0)
     layers.extend([paths3d, tracks3d])
     lines_3d = {}  # layer: (segments (n, 2, 2) row/col start and offset, z start (n), z offset (n)), z in m
-    extent_m, deep_m, sea_grid = None, None, None
+    if meshes is None:
+        meshes = meshes_3d(args, land_bounds, land)
+    extent_m, deep_m, sea_grid = None, None, meshes.get("sea_grid")
     seafloor, coarse, coarse_index, detail_layer = None, None, None, [None]
-    try:
-        lon, lat, depth, faces, coarse_index, land_faces = viewer_io.build_seafloor_surface(
-            land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, with_index=True, with_land_faces=True)
-        sea_grid = (lon, lat, depth, faces, land_faces, coarse_index)
-        # drawn with the cells' corners: the seafloor meets the land squares (no cones under small islands)
-        lon, lat, depth, faces, coarse_index = viewer_io.seafloor_coast_mesh(lon, lat, depth, coarse_index)
+    sea_colormap = NapariColormap(SEA_DEPTH_COLORS, name="sea depth")
+    if meshes.get("sea") is not None:
+        lon, lat, depth, faces, coarse_index = meshes["sea"]
         row, col = to_display_xy(lon, lat, projection)
-        sea_blues = NapariColormap([[0.75, 0.88, 0.97, 1.0], [0.03, 0.15, 0.40, 1.0]], name="sea depth")
         extent_m = max(np.ptp(row), np.ptp(col)) * m_per_unit
         deep_m = float(np.percentile(depth[depth > 0], 99)) if np.any(depth > 0) else None
         # the colours span the shelf and trenches (darkest from the 99th percentile down), not the deep ocean
         sea_limits = (0.0, deep_m or max(float(depth.max()), 1.0))
         coarse = _seafloor_mesh(depth, row, col, faces, m_per_unit)
-        seafloor = napari.layers.Surface(coarse, name="seafloor", colormap=sea_blues, shading="smooth",
-                                         contrast_limits=sea_limits)
+        name = "seafloor" if coarse_index is not None else "seafloor (ETOPO1)"
+        seafloor = napari.layers.Surface(coarse, name=name, colormap=sea_colormap, shading="smooth",
+                                         gamma=SEA_DEPTH_GAMMA, contrast_limits=sea_limits)
         layers.append(seafloor)
-        log(f"3D: seafloor of {len(lon)} points, {len(faces)} faces")
-    except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
-        log(f"3D: no Norkyst seafloor ({err})")
-        try:  # elsewhere ETOPO1's (the land relief's data)
-            lon, lat, depth, faces = viewer_io.build_etopo_seafloor(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG)
-            row, col = to_display_xy(lon, lat, projection)
-            extent_m = max(np.ptp(row), np.ptp(col)) * m_per_unit
-            deep_m = float(np.percentile(depth[depth > 0], 99)) if np.any(depth > 0) else None
-            seafloor = napari.layers.Surface(
-                _seafloor_mesh(depth, row, col, faces, m_per_unit), name="seafloor (ETOPO1)", shading="smooth",
-                colormap=NapariColormap([[0.75, 0.88, 0.97, 1.0], [0.03, 0.15, 0.40, 1.0]], name="sea depth"),
-                contrast_limits=(0.0, deep_m or max(float(depth.max()), 1.0)))
-            layers.append(seafloor)
-            log(f"3D: ETOPO1 seafloor of {len(lon)} points, {len(faces)} faces")
-        except Exception as err:
-            log(f"3D: no seafloor ({err})")
     relief_factor = 0.08  # land heights at 1/12.5 of the depth exaggeration: mountains stay hills
-    try:
-        try:
-            outer_grid = viewer_io._load_topaz_grid()
-        except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
-            outer_grid = None
-            log(f"3D: no TOPAZ grid beyond Norkyst ({err})")
-        lon, lat, height, faces, outer_sea = viewer_io.build_land_relief(
-            land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, sea_grid=sea_grid, outer_grid=outer_grid,
-            coast=viewer_io.roaring_landmask() if land == "gshhg" else None)
-        faces = clip_faces(lat, lon, faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)  # as the 2D land
-        if outer_sea is not None:
-            outer_sea = (*outer_sea[:3], clip_faces(outer_sea[1], outer_sea[0], outer_sea[3], land_bounds,
-                                                    LAND_BOUNDS_MARGIN_DEG), *outer_sea[4:])
-        if outer_sea is not None and len(outer_sea[3]):
-            o_row, o_col = to_display_xy(outer_sea[0], outer_sea[1], projection)
-            limits = tuple(seafloor.contrast_limits)
-            layers.append(napari.layers.Surface(
-                _seafloor_mesh(outer_sea[2], o_row, o_col, outer_sea[3], m_per_unit),
-                name="seafloor (TOPAZ)", colormap=seafloor.colormap, contrast_limits=limits, shading="smooth"))
-            log(f"3D: TOPAZ seafloor of {len(outer_sea[3])} faces beyond Norkyst")
+    relief = None
+    if seafloor is not None and meshes.get("topaz_sea") is not None:
+        o_lon, o_lat, o_depth, o_faces = meshes["topaz_sea"]
+        o_row, o_col = to_display_xy(o_lon, o_lat, projection)
+        layers.append(napari.layers.Surface(
+            _seafloor_mesh(o_depth, o_row, o_col, o_faces, m_per_unit), name="seafloor (TOPAZ)",
+            colormap=sea_colormap, contrast_limits=tuple(seafloor.contrast_limits), shading="smooth",
+            gamma=SEA_DEPTH_GAMMA))
+    terrain = NapariColormap(LAND_3D_COLORS, name="terrain")
+    if meshes.get("relief") is not None:
+        lon, lat, height, faces = meshes["relief"]
         row, col = to_display_xy(lon, lat, projection)
-        terrain = NapariColormap(LAND_3D_COLORS, name="terrain")
-        layers.append(napari.layers.Surface((np.column_stack([height / m_per_unit, row, col]), faces, height),
-                                            name="land relief", colormap=terrain, shading="smooth",
-                                            contrast_limits=(0, max(float(height.max()), 1.0))))
-        log(f"3D: land relief of {len(faces)} faces")
-    except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
-        log(f"3D: no land relief ({err})")
-    # beyond that, under the coarse land around: ETOPO1's seafloor, coarser
-    around = min(coarse_land_deg(args), 60.0)
-    around_lat = around / 2 if around < viewer_io.COARSE_LAND_CIRCLE_FROM_DEG else around  # as the coarse land
-    if seafloor is not None and around > 0:
-        try:
-            lat_min, lat_max, lon_min, lon_max = land_bounds
-            m = LAND_BOUNDS_MARGIN_DEG
-            outer = (max(lat_min - around_lat, -89.0), min(lat_max + around_lat, 89.0),
-                     max(lon_min - around, -180.0), min(lon_max + around, 180.0))
-            # everywhere: also under the land, which has holes where GSHHG has lakes
-            lon, lat, depth, faces = viewer_io.build_etopo_seafloor(outer, max_vertices=200_000, everywhere=True)
-            # within the coarse land's box (ETOPO's is rounded out to whole degrees); not where the seafloor
-            # above is (its box), but up to it: triangles with a corner outside that
-            within = (lat >= outer[0]) & (lat <= outer[1]) & (lon >= outer[2]) & (lon <= outer[3])
-            if around_lat == around:  # a circle around the centre (great-circle distance)
-                lat_c, lon_c = np.radians(0.5 * (lat_min + lat_max)), np.radians(0.5 * (lon_min + lon_max))
-                cos_d = (np.sin(lat_c) * np.sin(np.radians(lat))
-                         + np.cos(lat_c) * np.cos(np.radians(lat)) * np.cos(np.radians(lon) - lon_c))
-                within &= cos_d >= np.cos(np.radians(around))
-            inside = ((lat >= lat_min - m) & (lat <= lat_max + m) & (lon >= lon_min - m) & (lon <= lon_max + m))
-            faces = faces[within[faces].all(axis=1) & ~inside[faces].all(axis=1)]
-            if len(faces):
-                row, col = to_display_xy(lon, lat, projection)
-                faces = faces[np.isfinite(row[faces]).all(axis=1) & np.isfinite(col[faces]).all(axis=1)]
-                layers.append(napari.layers.Surface(
-                    _seafloor_mesh(depth, row, col, faces, m_per_unit), name="seafloor (ETOPO1, around)",
-                    colormap=seafloor.colormap, contrast_limits=tuple(seafloor.contrast_limits), shading="smooth"))
-                log(f"3D: ETOPO1 seafloor of {len(faces)} faces around")
-        except Exception as err:
-            log(f"3D: no seafloor around ({err})")
+        relief = napari.layers.Surface((np.column_stack([height / m_per_unit, row, col]), faces, height),
+                                       name="land relief", colormap=terrain, shading="smooth",
+                                       contrast_limits=(0, max(float(height.max()), 1.0)))
+        layers.append(relief)
+    # beyond the box, under the coarse land around: ETOPO1's seafloor and the land relief on, coarser
+    for key, name in (("sea_around", "seafloor (ETOPO1, around)"), ("relief_around", "land relief (around)")):
+        base = seafloor if key == "sea_around" else relief
+        if base is None or meshes.get(key) is None:
+            continue
+        lon, lat, values, faces = meshes[key]
+        row, col = to_display_xy(lon, lat, projection)
+        faces = faces[np.isfinite(row[faces]).all(axis=1) & np.isfinite(col[faces]).all(axis=1)]
+        if not len(faces):
+            continue
+        data = (_seafloor_mesh(values, row, col, faces, m_per_unit) if key == "sea_around"
+                else (np.column_stack([values / m_per_unit, row, col]), faces, values))
+        layers.append(napari.layers.Surface(data, name=name, colormap=base.colormap, shading="smooth",
+                                            contrast_limits=tuple(base.contrast_limits), gamma=base.gamma))
     if extent_m is None or not deep_m:
         r0, r1, c0, c1 = frames.disp_extent
         extent_m = max(r1 - r0, c1 - c0) * m_per_unit
@@ -5641,7 +5787,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     row_layout.addWidget(QLabel("vertical exaggeration"))
     exag_now = [exag]
 
-    line_rgba = {paths3d: (1.0, 1.0, 0.0, 0.5), tracks3d: (1.0, 1.0, 0.0, 1.0)}
+    line_rgba = {paths3d: (*PATH_3D_RGB, 0.6), tracks3d: (*PATH_3D_RGB, 1.0)}
 
     def _put_lines(layer):
         segments, z0, dz = lines_3d.get(layer, (np.empty((0, 2, 2)), np.empty(0), np.empty(0)))
@@ -5650,7 +5796,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         _color_lines(layer)
 
     def _color_lines(layer):
-        """yellow, towards deep blue with the depth of each segment's middle when depth tint is on"""
+        """PATH_3D_RGB, towards deep blue with the depth of each segment's middle when depth tint is on"""
         _segments, z0, dz = lines_3d.get(layer, (None, np.empty(0), np.empty(0)))
         if len(z0) == 0:
             return
@@ -5664,7 +5810,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         for layer in layers:
             if layer in (paths3d, tracks3d):  # exaggerated in their data: a stretched line's width hangs down
                 continue
-            layer.scale = (value * (relief_factor if layer.name == "land relief" else 1), 1, 1)
+            layer.scale = (value * (relief_factor if layer.name.startswith("land relief") else 1), 1, 1)
     # applied once the clicking stops, a typed value on Enter or leaving the field
     row_layout.insertWidget(1, _StepBox(exag, step="log", fast=None, lo=1, hi=100_000, on_change=_scale,
                                         tooltip="Depth drawn this many times deeper than the horizontal scale"))
@@ -5718,6 +5864,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         if d_step >= coarse_index[0]:
             log("3D: seafloor detail: the view is too large for more detail, zoom in")
             return
+        d_faces = clip_faces(d_lat, d_lon, d_faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)
         d_row, d_col = to_display_xy(d_lon, d_lat, projection)
         detail = _seafloor_mesh(d_depth, d_row, d_col, d_faces, m_per_unit)
         # the coarse seafloor without its triangles inside the detail's grid rectangle
@@ -5726,10 +5873,12 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         seafloor.data = (coarse[0], coarse[1][~inside[coarse[1]].all(axis=1)], coarse[2])
         if detail_layer[0] is None:
             detail_layer[0] = napari.layers.Surface(detail, name="seafloor (detail)", colormap=seafloor.colormap,
+                                                    gamma=SEA_DEPTH_GAMMA,
                                                     contrast_limits=tuple(seafloor.contrast_limits),
                                                     shading="smooth", scale=seafloor.scale)
             layers.append(detail_layer[0])
             viewer.add_layer(detail_layer[0])
+            _terrain_first()
             _points_on_top()
         else:
             detail_layer[0].data = detail
@@ -5744,26 +5893,28 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             return
         z = np.asarray(frames.extra["z"][rows, t_index], dtype=np.float64) if len(rows) else np.empty(0)
         data = np.column_stack([np.nan_to_num(z) / m_per_unit, xy]) if len(rows) else np.empty((0, 3))
-        ev = points3d.events
-        with contextlib.ExitStack() as stack:
-            for name in ("data", "size", "face_color", "border_color", "border_width"):
-                if hasattr(ev, name):
-                    stack.enter_context(getattr(ev, name).blocker())
-            for name in ("_face", "_border"):
-                manager = getattr(points3d, name, None)
-                if manager is not None and hasattr(manager.events, "colors"):
-                    stack.enter_context(manager.events.colors.blocker())
-            points3d.data = data
-            if len(data):
-                points3d.size = np.asarray(points_layer.size)
-                face = np.array(points_layer.face_color, dtype=float)
-                if tint.isChecked():
-                    face = depth_tinted(face, z, tint_depth)
-                points3d.face_color = face
-        points3d.refresh()
+        face = None
+        if len(data):
+            face = np.array(points_layer.face_color, dtype=float)
+            if tint.isChecked():
+                face = depth_tinted(face, z, tint_depth)
+        for layer in (points3d, through3d):
+            ev = layer.events
+            with contextlib.ExitStack() as stack:
+                for name in ("data", "size", "face_color", "border_color", "border_width"):
+                    if hasattr(ev, name):
+                        stack.enter_context(getattr(ev, name).blocker())
+                for name in ("_face", "_border"):
+                    manager = getattr(layer, name, None)
+                    if manager is not None and hasattr(manager.events, "colors"):
+                        stack.enter_context(manager.events.colors.blocker())
+                layer.data = data
+                if len(data):
+                    layer.size = np.asarray(points_layer.size)
+                    layer.face_color = face
+            layer.refresh()
 
     shown_3d = [False]
-    hidden_conc = []  # concentration layers hidden while in 3D
     hidden_vectors = []  # and the 2D arrows: napari fails to draw a Vectors layer in 3D, on every repaint
 
     def _vectors_added(event):
@@ -5794,10 +5945,19 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         # after napari has finished its own switch
         QTimer.singleShot(0, lambda: _switch(on))
 
+    def _terrain_first():
+        """the seafloor and land relief drawn first: a concentration map drawn before them hides them (black)
+        under its empty cells, which are transparent but still take the depth"""
+        terrain = [layer for layer in viewer.layers if isinstance(layer, napari.layers.Surface)
+                   and (layer in layers or layer is detail_layer[0])]
+        for k, layer in enumerate(terrain):
+            viewer.layers.move(viewer.layers.index(layer), k)
+
     def _points_on_top():
-        """particles 3D drawn last: without the depth test (see points3d), after the seafloor and land"""
-        if points3d in viewer.layers and viewer.layers.index(points3d) != len(viewer.layers) - 1:
-            viewer.layers.move(viewer.layers.index(points3d), len(viewer.layers))
+        """particles 3D drawn last, their faint copy (without the depth test) after them"""
+        for layer in (points3d, through3d):
+            if layer in viewer.layers and viewer.layers.index(layer) != len(viewer.layers) - 1:
+                viewer.layers.move(viewer.layers.index(layer), len(viewer.layers))
 
     def _switch(on):
         if on != (viewer.dims.ndisplay == 3):
@@ -5806,27 +5966,22 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             log(f"3D: switching to {'3D' if on else '2D'}")
             # added once and then only hidden in 2D: removing them crashed napari (segmentation fault)
             for layer in layers:
-                layer.visible = on and (layer is not points3d or particles_wanted())
+                layer.visible = on and (layer not in (points3d, through3d) or particles_wanted())
                 if on and layer not in viewer.layers:
                     viewer.add_layer(layer)
-                    if layer is points3d:
-                        fixed_pixel_size(points3d)
+                    if layer in (points3d, through3d):
+                        fixed_pixel_size(layer)
             points_layer.visible = not on
+            # the active layer is the shown particles: napari reads the active layer's value under the
+            # mouse, and the hidden one's sizes are not kept up (an error at each mouse move)
+            if on and viewer.layers.selection.active is points_layer:
+                viewer.layers.selection.active = points3d
+            elif not on and viewer.layers.selection.active is points3d:
+                viewer.layers.selection.active = points_layer
             if on:
+                _terrain_first()
                 _points_on_top()
-            # concentration maps lie in the surface plane, over the particles below: off in 3D,
-            # back in 2D the ones that were shown
-            if on:
-                hidden_conc[:] = [layer for layer in viewer.layers if layer.visible
-                                  and layer.name.startswith(("water concentration", "sediment concentration",
-                                                             "total mass"))]
-                for layer in hidden_conc:
-                    layer.visible = False
-            else:
-                for layer in hidden_conc:
-                    if layer in viewer.layers:
-                        layer.visible = True
-                hidden_conc.clear()
+            # concentration maps stay as in 2D, in the surface plane (the particles 3D are drawn over them)
             if on:
                 late = [layer for layer in viewer.layers if layer.visible
                         and isinstance(layer, napari.layers.Vectors) and layer not in layers]
@@ -6149,6 +6304,7 @@ def _setup_mass(frames, add_dock, input_path, cache_params, name_species, units,
             return
         if isinstance(result, Exception):
             status.setText(f"Mass failed: {result}")
+            update.on_busy(False)
             return
         partial = result.pop("partial", False)
         state["sums"], state["pending"] = result, None
@@ -6156,6 +6312,8 @@ def _setup_mass(frames, add_dock, input_path, cache_params, name_species, units,
         update(state["t_index"])
         if partial:
             QTimer.singleShot(300, _poll)
+        else:
+            update.on_busy(False)
 
     def _plot():
         sums = state["sums"]
@@ -6195,12 +6353,14 @@ def _setup_mass(frames, add_dock, input_path, cache_params, name_species, units,
 
     def _shown(visible):
         if visible and not state["started"]:
+            update.on_busy(True)
             _start()
             QTimer.singleShot(0, _poll)
         elif visible:
             update(state["t_index"])
     dock.visibilityChanged.connect(_shown)
     update.dock = dock
+    update.on_busy = lambda on: None  # told when the summing starts and ends (the Mass button's spinner)
     return update
 
 
@@ -6649,7 +6809,21 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     show_box.currentTextChanged.connect(lambda _text: update())
     conc_box.currentIndexChanged.connect(lambda _i: update())
     line_layer.events.data.connect(_debounce(_on_line_changed, delay_ms=200))
-    dock.visibilityChanged.connect(lambda visible: update() if visible else None)
+    def _panel_shown(visible):  # the transect line and band only with the panel
+        for layer in (line_layer, band_layer):
+            layer.visible = visible
+        if visible:
+            update()
+    dock.visibilityChanged.connect(_panel_shown)
+
+    def _on_top():  # over everything, the particles too (in 3D drawn last too, after the particles 3D)
+        top = [layer for layer in (band_layer, line_layer) if layer in viewer.layers]
+        n = len(viewer.layers)
+        if top and [viewer.layers.index(layer) for layer in top] != list(range(n - len(top), n)):
+            for layer in top:
+                viewer.layers.move(viewer.layers.index(layer), len(viewer.layers))
+    for event in (viewer.layers.events.inserted, viewer.layers.events.moved):
+        event.connect(lambda event: QTimer.singleShot(0, _on_top))  # after the change itself
     update.dock = dock
     return update
 
@@ -6688,6 +6862,7 @@ def main():
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     log_path = args.log_file or Path("alibi_logs") / f"alibi_{stamp}.log"
     _DEBUG[0] = args.debug
+    _VERBOSE_LOG[0] = args.verbose_log
     _setup_crash_logging(log_path, sys.argv)
     log(f"args: {vars(args)}")
     log(f"settings: {config_file or 'built-in defaults (no config file)'}")
@@ -7103,28 +7278,44 @@ def main():
     # coarse GSHHG land around the detailed land (a hole where that is), so the map does not end at the
     # run's box when zoomed out: drawn only, the land tests use the detailed land
     coarse_deg = coarse_land_deg(args)
+    grid_rings = {}  # kind: its grid's outline, None when it could not be read
+
+    def coarse_mesh(kinds):
+        """the coarse land's (display xy, faces, values) with a hole where the detailed land of kinds
+        (grid kinds; None: all of the box) is drawn, None when empty"""
+        covered = None
+        if kinds is not None:
+            for kind in kinds:
+                if kind not in grid_rings:
+                    try:
+                        grid_rings[kind] = viewer_io.detailed_grid_rings(
+                            (kind,), args.grid_file, land_bounds, LAND_BOUNDS_MARGIN_DEG)[0]
+                    except Exception as err:
+                        log(f"Coarse land: no {kind} grid outline ({type(err).__name__}: {err})")
+                        grid_rings[kind] = None
+            covered = [grid_rings[k] for k in sorted(kinds)]
+            covered = None if any(r is None for r in covered) else covered
+        coarse = viewer_io.build_coarse_land_mesh(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG,
+                                                  around_deg=coarse_deg, covered=covered)
+        if coarse is None or not len(coarse[1]):
+            return None
+        xy = np.column_stack(to_display_xy(coarse[0][:, 1], coarse[0][:, 0], projection))
+        # no unplaced points, and with --projection latlon no triangles across the date line (in an
+        # azimuthal projection those around a pole are fine)
+        keep = np.isfinite(xy[coarse[1]]).all(axis=(1, 2))
+        if args.projection == "latlon":
+            keep &= np.ptp(coarse[0][coarse[1], 1], axis=1) < 180.0
+        return (xy, coarse[1][keep], coarse[2]) if keep.any() else None
+
+    coarse_meshes = {}  # the detailed land's grid kinds: the coarse land around it
     if coarse_deg > 0:
         try:
             # inside the box too where the detailed land's grids do not reach (e.g. beyond TOPAZ5's corner)
-            try:
-                covered = viewer_io.detailed_grid_rings({"norkyst": ("norkyst", "topaz5"),
-                                                         "topaz5": ("topaz5",)}.get(land, ())) or None
-            except Exception as err:
-                log(f"Coarse land: the whole box left to the detailed land ({type(err).__name__}: {err})")
-                covered = None
-            coarse = viewer_io.build_coarse_land_mesh(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG,
-                                                      around_deg=coarse_deg, covered=covered)
-            if coarse is not None and len(coarse[1]):
-                xy = np.column_stack(to_display_xy(coarse[0][:, 1], coarse[0][:, 0], projection))
-                # no unplaced points, and with --projection latlon no triangles across the date line (in an
-                # azimuthal projection those around a pole are fine)
-                keep = np.isfinite(xy[coarse[1]]).all(axis=(1, 2))
-                if args.projection == "latlon":
-                    keep &= np.ptp(coarse[0][coarse[1], 1], axis=1) < 180.0
-                coarse = (coarse[0], coarse[1][keep], coarse[2])
-            if coarse is not None and len(coarse[1]):
+            kinds = {"norkyst": ("norkyst", "topaz5"), "topaz5": ("topaz5",), "model": ("model",)}.get(land)
+            coarse = coarse_meshes[kinds] = coarse_mesh(kinds)
+            if coarse is not None:
                 viewer.add_surface(
-                    (xy, *coarse[1:]),
+                    coarse,
                     name=COARSE_LAND_NAME, colormap="gray", opacity=1.0, contrast_limits=LAND_CONTRAST_LIMITS,
                     metadata={"land_detail_m": viewer_io.COARSE_LAND_TOLERANCE_DEG * 111_000})
                 log(f"Coarse land: {len(coarse[1])} faces, " + (
@@ -7193,6 +7384,72 @@ def main():
                 metadata={"land_detail_m": detail})
             log(f"{name} built (hidden): {len(land_v)} vertices, {len(land_f)} faces, detail ~{detail:.0f} m")
     sort_land_layers(viewer)
+
+    # the coarse land's hole follows the detailed land shown (e.g. none where TOPAZ5's is hidden)
+    coarse_kinds = [{"norkyst": ("norkyst", "topaz5"), "topaz5": ("topaz5",), "model": ("model",)}.get(land)]
+    coarse_done = queue.Queue()
+
+    def _shown_kinds():
+        shown = {n for n in all_land_names() if n != COARSE_LAND_NAME and n in viewer.layers
+                 and viewer.layers[n].visible}
+        if shown - {LAND_LAYER_NAMES["norkyst"], LAND_LAYER_NAMES["topaz5"], LAND_LAYER_NAMES["model"],
+                    "land (TOPAZ5 beyond Norkyst)"}:
+            return None  # GSHHG or OSM: all of the box
+        kinds = {"model"} if LAND_LAYER_NAMES["model"] in shown else set()
+        if LAND_LAYER_NAMES["norkyst"] in shown:
+            kinds.add("norkyst")
+            if "land (TOPAZ5 beyond Norkyst)" in shown:
+                kinds.add("topaz5")
+        if LAND_LAYER_NAMES["topaz5"] in shown:
+            kinds.add("topaz5")
+        return tuple(sorted(kinds))
+
+    def _follow_land(event=None):
+        if COARSE_LAND_NAME not in viewer.layers or viewer.dims.ndisplay == 3:  # 3D swaps the TOPAZ land
+            return
+        kinds = _shown_kinds()
+        if kinds == coarse_kinds[0]:
+            return
+        coarse_kinds[0] = kinds
+        if kinds in coarse_meshes:
+            _set_coarse(kinds)
+            return
+
+        def work():
+            try:
+                coarse_done.put((kinds, coarse_mesh(kinds)))
+            except Exception as err:
+                coarse_done.put((kinds, err))
+        threading.Thread(target=work, daemon=True).start()
+        QTimer.singleShot(200, _poll_coarse)
+
+    def _poll_coarse():
+        try:
+            kinds, mesh = coarse_done.get_nowait()
+        except queue.Empty:
+            QTimer.singleShot(200, _poll_coarse)
+            return
+        if isinstance(mesh, Exception):
+            log(f"Coarse land not remade ({type(mesh).__name__}: {mesh})")
+            return
+        coarse_meshes[kinds] = mesh
+        if kinds == coarse_kinds[0]:
+            _set_coarse(kinds)
+
+    def _set_coarse(kinds):
+        mesh = coarse_meshes[kinds]
+        layer = viewer.layers[COARSE_LAND_NAME]
+        layer.data = mesh if mesh is not None else (np.zeros((3, 2)), np.zeros((1, 3), dtype=int), np.zeros(3))
+        log(f"Coarse land: hole for {', '.join(kinds) if kinds else 'no' if kinds is not None else 'all the'}"
+            f" detailed land")
+
+    def _watch_land(layer):
+        if layer.name in all_land_names() and layer.name != COARSE_LAND_NAME:
+            layer.events.visible.connect(_follow_land)
+
+    for layer in list(viewer.layers):
+        _watch_land(layer)
+    viewer.layers.events.inserted.connect(lambda event: (_watch_land(event.value), _follow_land()))
 
     # Optional seafloor-depth backdrop (--show-bathymetry) -- Norkyst's
     # own native grid only (same grid/crop/mesh geometry as the land mesh
@@ -8083,7 +8340,7 @@ def main():
             result["land"] = (_grid_land_names(kind), meshes)
             return result
 
-        conc_colormap = [None]  # the panel's colormap for every concentration layer; None: their own
+        conc_colormap = [CONC_COLORMAP]  # the panel's colormap for every concentration layer; None: their own
         own_colormaps = {}  # id(layer): its own colormap, while another is chosen
 
         def _set_conc_colormap(name):
@@ -8226,7 +8483,23 @@ def main():
             on_colormap=_set_conc_colormap,
         )
         conc_panel.only_filtered.toggled.connect(_on_only_filtered)
-        bind_dock("Concentration", add_dock(conc_panel, name="Concentration", area="left", visible=False))
+        conc_panel.on_busy = lambda on: view_control.busy("Concentration", on)
+        conc_dock = add_dock(conc_panel, name="Concentration", area="left", visible=False)
+        conc_hidden = []  # the concentration layers the button hid, shown again with it
+
+        def _conc_button(on):  # the panel, and the maps with it
+            conc_dock.setVisible(on)
+            if not on:
+                conc_hidden[:] = [layer for layer in viewer.layers if layer.visible and layer.name.startswith(
+                    ("water concentration", "sediment concentration", "total "))]
+                for layer in conc_hidden:
+                    layer.visible = False
+            else:
+                for layer in conc_hidden:
+                    if layer in viewer.layers:
+                        layer.visible = True
+                conc_hidden.clear()
+        view_control.bind("Concentration", _conc_button, conc_dock.isVisible, conc_dock.visibilityChanged.connect)
         if update_concentration.startup is not None:
             # the --conc-period/--grid/--zlevels concentration asked for on the command line
             startup_settings = dict(conc_panel.settings(), depth_range=None, **update_concentration.startup)
@@ -8371,14 +8644,14 @@ def main():
         # just "somewhere in this frame" -- see log()'s own docstring for
         # why this matters here (no catchable Python traceback for that
         # class of crash).
-        log(f"frame t_index={t_index}/{frames.n_time - 1}: update_frame...")
+        log(f"frame t_index={t_index}/{frames.n_time - 1}: update_frame...", verbose=True)
         update_frame(t_index)
-        log(f"frame t_index={t_index}: update_concentration (mode={args.conc_period})...")
+        log(f"frame t_index={t_index}: update_concentration (mode={args.conc_period})...", verbose=True)
         update_concentration(t_index)
         for _extra_upd in extra_conc_updates:
             _extra_upd(t_index)
         inspector.set_current_time(time_values[t_index])
-        log(f"frame t_index={t_index}: done, n_active={len(get_current_rows())}, RSS {_rss_gb():.1f} GB")
+        log(f"frame t_index={t_index}: done, n_active={len(get_current_rows())}, RSS {_rss_gb():.1f} GB", verbose=True)
 
     # Reentrancy guard. Confirmed via a real crash traceback: while dragging
     # the time slider, state["t_index"] was found to be AHEAD of the
@@ -8467,13 +8740,13 @@ def main():
     # particles (3D) and trajectories (3D and map) towards deep blue with depth; the 3D panel's checkbox
     depth_tint = {"on": True, "depth": None, "changed": lambda: _tint_map_paths()}
 
-    def _build_3d(view=None):
+    def _build_3d(view=None, meshes=None):
         view_3d[0] = _setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
                                get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
                                redraw=lambda: update_frame(get_current_t_index()), land=land, view=view,
                                on_switched=_switched_3d,
                                particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
-                               depth_tint=depth_tint)
+                               depth_tint=depth_tint, meshes=meshes)
         update_frame.after.append(view_3d[0])
         QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
         # only in 3D: on the way back to the map they are hidden while the map's are still hidden too
@@ -8494,14 +8767,24 @@ def main():
                                   viewer_io.compound_name(ds))
         update_frame.after.append(update_mass)
         bind_dock("Mass", update_mass.dock)
+        update_mass.on_busy = lambda on: view_control.busy("Mass", on)
     # the 3D button's label: 2D once the 3D view is there (built and switched), not at the click
     switched_3d = []
 
     def _switched_3d():
+        view_control.busy("3D", False)
         for f in switched_3d:
             f()
-    view_control.bind("3D", lambda on: setattr(viewer.dims, "ndisplay", 3 if on else 2),
-                      lambda: viewer.dims.ndisplay == 3, switched_3d.append, on_text="2D")
+
+    def _set_3d(on):
+        """the switch, after the button shows it is working (the first 3D view takes a while to build)"""
+        if (viewer.dims.ndisplay == 3) == on:
+            return
+        if not view_control.is_busy("3D"):
+            QTimer.singleShot(300_000, lambda: view_control.is_busy("3D") and _switched_3d())  # never stuck
+        view_control.busy("3D", True, "3D" if on else "2D")
+        QTimer.singleShot(50, lambda: setattr(viewer.dims, "ndisplay", 3 if on else 2))  # once that is drawn
+    view_control.bind("3D", _set_3d, lambda: viewer.dims.ndisplay == 3, switched_3d.append, on_text="2D")
     if args.three_d is not None:
         _build_3d()
     else:
@@ -8523,18 +8806,39 @@ def main():
                 _no_3d_view()
                 return
             log("3D: building the 3D view")
+            t_build = time.time()
             viewer.status = "Building the 3D view..."
+
+            made = queue.Queue()
+
+            def _make():  # the meshes off the GUI thread: the viewer stays responsive meanwhile
+                try:
+                    made.put(meshes_3d(args, land_bounds, land))
+                except Exception:
+                    import traceback
+                    made.put(traceback.format_exc())
 
             def _build():
                 try:
-                    _build_3d(view)
+                    meshes = made.get_nowait()
+                except queue.Empty:
+                    QTimer.singleShot(100, _build)
+                    return
+                try:
+                    if isinstance(meshes, str):
+                        raise RuntimeError(meshes)
+                    _build_3d(view, meshes)  # the layers, on the GUI thread
                     viewer.status = "Ready"
+                    log(f"3D view ready in {time.time() - t_build:.0f} s", show=True)
+                    if viewer.dims.ndisplay != 3:  # back on the map meanwhile: no switch to wait for
+                        _switched_3d()
                 except Exception:
                     import traceback
                     log(f"3D: building failed:\n{traceback.format_exc()}")
                     viewer.status = "Building the 3D view failed, see the log"
                     _no_3d_view()
-            QTimer.singleShot(50, _build)  # after napari's own switch, with the message drawn
+            threading.Thread(target=_make, daemon=True).start()
+            QTimer.singleShot(100, _build)
         viewer.dims.events.ndisplay.connect(_lazy_3d, position="first")
     time_control = TimeControl(frames.n_time, time_labels, on_frame_changed, on_stop=_on_play_stop)
     time_control_box[0] = time_control
@@ -8821,7 +9125,7 @@ def main():
     # MAX_SEGMENTS_3D: 395,000 segments over the 3D seafloor crashed GNOME Shell (Wayland), 314,000 did not
     MANY_PATHS, MAX_SEGMENTS, MAX_SEGMENTS_3D = 500, 2_000_000, 150_000
     many_paths_layer = list_when_used(viewer, keep_screen_width(viewer, napari.layers.Vectors(
-        np.empty((0, 2, 2)), name="filtered trajectories", edge_color=[1.0, 1.0, 0.0, 0.5],
+        np.empty((0, 2, 2)), name="filtered trajectories", edge_color=PATH_2D_RGBA,
         vector_style="line",
     ), 1.0))
 
@@ -8926,11 +9230,11 @@ def main():
             return
         z0, dz = _paths_depth() if depth_tint["on"] else (None, None)
         if z0 is None:
-            many_paths_layer.edge_color = np.tile([1.0, 1.0, 0.0, 0.5], (n, 1))
+            many_paths_layer.edge_color = np.tile(PATH_2D_RGBA, (n, 1))
             return
         if depth_tint["depth"] is None:
             depth_tint["depth"] = depth_tint_depth(frames.extra["z"])
-        many_paths_layer.edge_color = depth_tinted([1.0, 1.0, 0.0, 0.5], z0 + 0.5 * dz, depth_tint["depth"])
+        many_paths_layer.edge_color = depth_tinted(PATH_2D_RGBA, z0 + 0.5 * dz, depth_tint["depth"])
 
     def _paths_to_3d(event=None):  # the same trajectories in the 3D view, at the particles' depth
         _tint_map_paths()
@@ -8990,7 +9294,15 @@ def main():
 
     def _set_paths(on):
         if on:
-            view_control.status.setText(_on_show_paths(view_control.max_paths.value))
+            view_control.busy("Trajectories", True)
+
+            def _draw():  # once the spinner is drawn; not when switched off meanwhile
+                try:
+                    if paths_btn.isChecked():
+                        view_control.status.setText(_on_show_paths(view_control.max_paths.value))
+                finally:
+                    view_control.busy("Trajectories", False)
+            QTimer.singleShot(30, _draw)
         else:
             _on_hide_paths()
             view_control.status.setText("")
@@ -9122,6 +9434,14 @@ def main():
     QTimer.singleShot(1200, view_control.sync)
     # after the start-up layout (maximize, docks) settles, so the first view stays centred
     QTimer.singleShot(1500, lambda: keep_view_on_resize(viewer))
+
+    def _ready():  # good news in the terminal too, not only the warnings
+        times = f"{str(frames.time[0])[:16].replace('T', ' ')} .. {str(frames.time[-1])[:16].replace('T', ' ')}"
+        what = ", ".join(p for p in (viewer_io.compound_name(ds), f"{frames.lon.shape[0]:,} particles",
+                                     f"{frames.n_time} output times {times}") if p)
+        log(f"alibi ready in {time.time() - _STARTED:.0f} s: {what}", show=True)
+        log(_gl_renderer(viewer), show=True)
+    QTimer.singleShot(1600, _ready)  # once the window is up and laid out
     if args.sprite and "opendrift_class" not in ds.attrs:
         log("sprites: only for OpenDrift output")
     elif args.sprite:

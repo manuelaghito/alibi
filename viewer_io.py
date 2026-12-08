@@ -1694,40 +1694,47 @@ def build_land_mesh(bounds: tuple = None, *, margin_deg: float = 0.0) -> tuple:
     return _land_quads_only(vertices, land.ravel())
 
 
-NORKYST_MISSING_SEA_CELLS = 10000  # a land area of Norkyst's grid this large that GSHHG has as sea is not modelled
+MISSING_SEA_CELLS = 10000  # a land area of a model grid this large that GSHHG has as sea is not modelled
 _NORKYST_MISSING_SEA: list = [None]
 
 
 def _norkyst_missing_sea():
     """Norkyst's native grid cells that are land only because Norkyst leaves the sea out (the Gulf of
-    Bothnia): connected areas of more than NORKYST_MISSING_SEA_CELLS cells that GSHHG has as sea"""
-    if _NORKYST_MISSING_SEA[0] is not None:
-        return _NORKYST_MISSING_SEA[0]
-    grid_path = _norkyst_grid_path()
-    key = hashlib.sha1(json.dumps([os.path.abspath(grid_path), os.path.getmtime(grid_path),
-                                   NORKYST_MISSING_SEA_CELLS]).encode()).hexdigest()[:12]
-    path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), f"norkyst_missing_sea_{key}.npz")
+    Bothnia), see missing_sea"""
+    if _NORKYST_MISSING_SEA[0] is None:
+        with xr.open_dataset(_norkyst_grid_path()) as grid_ds:
+            lat, lon, mask = (grid_ds[v].values for v in ("lat_rho", "lon_rho", "mask_rho"))
+        _NORKYST_MISSING_SEA[0] = missing_sea(lat, lon, mask < 0.5)
+    return _NORKYST_MISSING_SEA[0]
+
+
+def missing_sea(lat, lon, land):
+    """a model grid's land cells that are land only because the model leaves that sea out (Norkyst's Gulf
+    of Bothnia): connected areas of more than MISSING_SEA_CELLS cells that GSHHG has as sea; cached in
+    GRID_CACHE_DIR"""
+    lat, lon, land = (np.asarray(a) for a in (lat, lon, land))
+    digest = hashlib.sha1(np.packbits(land).tobytes())
+    for a in (lat, lon):
+        digest.update(np.ascontiguousarray(a, dtype=np.float32).tobytes())
+    digest.update(json.dumps([land.shape, MISSING_SEA_CELLS]).encode())
+    path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), f"missing_sea_{digest.hexdigest()[:12]}.npz")
     if os.path.exists(path):
         with np.load(path) as cached:
-            _NORKYST_MISSING_SEA[0] = np.unpackbits(cached["bits"])[:np.prod(cached["shape"])].reshape(
-                cached["shape"]).astype(bool)
-    else:
-        from scipy import ndimage
-        with xr.open_dataset(grid_path) as grid_ds:
-            lat, lon, mask = (grid_ds[v].values for v in ("lat_rho", "lon_rho", "mask_rho"))
-        from roaring_landmask import RoaringLandmask
-        gshhg = RoaringLandmask.new_with_provider(_landmask_provider("gshhg"))
-        sea = ~gshhg.contains_many(lon.ravel().astype(float), lat.ravel().astype(float)).reshape(lat.shape)
-        labels, _ = ndimage.label((mask < 0.5) & sea)
-        sizes = np.bincount(labels.ravel())
-        big = np.flatnonzero(sizes > NORKYST_MISSING_SEA_CELLS)
-        _NORKYST_MISSING_SEA[0] = np.isin(labels, big[big > 0])
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            np.savez(path, bits=np.packbits(_NORKYST_MISSING_SEA[0]), shape=lat.shape)
-        except OSError as err:
-            MESSAGE(f"Norkyst's missing sea not cached ({err})")
-    return _NORKYST_MISSING_SEA[0]
+            return np.unpackbits(cached["bits"])[:land.size].reshape(land.shape).astype(bool)
+    from scipy import ndimage
+    from roaring_landmask import RoaringLandmask
+    gshhg = RoaringLandmask.new_with_provider(_landmask_provider("gshhg"))
+    sea = ~gshhg.contains_many(lon.ravel().astype(float), lat.ravel().astype(float)).reshape(lat.shape)
+    labels, _ = ndimage.label(land & sea)
+    sizes = np.bincount(labels.ravel())
+    big = np.flatnonzero(sizes > MISSING_SEA_CELLS)
+    missing = np.isin(labels, big[big > 0])
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        np.savez(path, bits=np.packbits(missing))
+    except OSError as err:
+        MESSAGE(f"missing sea not cached ({err})")
+    return missing
 
 
 def _land_mesh_from_corners(lon_corner, lat_corner, land) -> tuple:
@@ -1746,7 +1753,8 @@ def build_model_land_mesh(source: str, bounds: tuple = None, *, margin_deg: floa
     import model_grid
     with _NETCDF_LOCK:  # netCDF/HDF5 is not thread-safe: other threads read files too
         g = model_grid.load_model_grid(source, bounds, margin_deg=max(margin_deg, 0.2))
-    return _land_mesh_from_corners(g["lon_corner"], g["lat_corner"], ~g["sea"])
+    land = ~g["sea"]
+    return _land_mesh_from_corners(g["lon_corner"], g["lat_corner"], land & ~missing_sea(g["lat"], g["lon"], land))
 
 
 COASTLINE = "gshhg"  # roaring_landmask's data for land: "gshhg" or "osm" (alibi --coastline)
@@ -1815,11 +1823,17 @@ COARSE_LAND_TOLERANCE_DEG = 0.03  # the coarse land's coastline simplified to ~3
 COARSE_LAND_CIRCLE_FROM_DEG = 45.0  # coarse land this far around or more: a circle, not a lon/lat box
 
 
-def detailed_grid_rings(kinds) -> list:
-    """(lat, lon) outlines of the grids of the detailed land kinds ("norkyst", "topaz5"; others: none)"""
+def detailed_grid_rings(kinds, model_source=None, bounds=None, margin_deg=0.0) -> list:
+    """(lat, lon) outlines of the grids of the detailed land kinds ("norkyst", "topaz5", "model": the grid
+    of model_source cropped as build_model_land_mesh; others: none)"""
     rings = []
     for kind in kinds:
-        if kind == "norkyst":
+        if kind == "model":
+            import model_grid
+            with _NETCDF_LOCK:
+                g = model_grid.load_model_grid(model_source, bounds, margin_deg=max(margin_deg, 0.2))
+            rings.append(_grid_perimeter(g["lat_corner"], g["lon_corner"]))
+        elif kind == "norkyst":
             with xr.open_dataset(_norkyst_grid_path()) as grid_ds:
                 rings.append(_grid_perimeter(grid_ds["lat_rho"].values, grid_ds["lon_rho"].values))
         elif kind == "topaz5":
@@ -1840,6 +1854,8 @@ def _detailed_area(hole: tuple, covered, step_deg: float = 0.1):
     box = shapely.box(hole[2], hole[0], hole[3], hole[1])
     if covered is None:
         return box
+    if not len(covered):
+        return shapely.Polygon()
     from pyproj import Transformer
     to_xy = Transformer.from_crs("EPSG:4326", "+proj=stere +lat_0=90 +lat_ts=70 +lon_0=0 +datum=WGS84",
                                  always_xy=True)
@@ -2156,7 +2172,7 @@ def seafloor_depth_at(lon, lat) -> np.ndarray:
 
 
 def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float = 0.05, sea_grid=None,
-                      outer_grid=None, coast=None):
+                      outer_grid=None, coast=None, cache_as=None):
     """Coarse land heights for the 3D view, from ETOPO1 every step_deg (downloaded once, kept in
     GRID_CACHE_DIR): (lon, lat, height, faces, outer_sea), height in m (sea 0), faces only where
     there is land. With sea_grid, build_seafloor_surface's (lon, lat, depth, faces): within that
@@ -2165,7 +2181,23 @@ def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float
     beyond sea_grid, and outer_sea its seafloor there as (lon, lat, depth, faces). ETOPO's own land
     only outside both. With coast (a roaring_landmask: GSHHG or OSM), the land is ETOPO's triangles
     wholly on that coast's land instead, their corners next to its sea at 1 m: the fine coastline drawn
-    flat at sea level stays in front."""
+    flat at sea level stays in front. cache_as (the coast's name), without sea_grid and outer_grid:
+    kept in GRID_CACHE_DIR."""
+    if cache_as is not None and sea_grid is None and outer_grid is None:
+        key = hashlib.sha1(json.dumps([[round(float(v), 4) for v in bounds], margin_deg, step_deg,
+                                       str(cache_as)]).encode()).hexdigest()[:12]
+        path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), "relief", f"relief_{key}.npz")
+        if os.path.exists(path):
+            with np.load(path) as cached:
+                return cached["lon"], cached["lat"], cached["height"], cached["faces"], None
+        lon, lat, height, faces, _ = build_land_relief(bounds, margin_deg=margin_deg, step_deg=step_deg,
+                                                       coast=coast)
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            np.savez(path, lon=lon, lat=lat, height=height, faces=faces)
+        except OSError as err:
+            MESSAGE(f"land relief not cached ({err})")
+        return lon, lat, height, faces, None
     lat0, lat1, lon0, lon1 = bounds
     lat0, lon0 = np.floor(lat0 - margin_deg), np.floor(lon0 - margin_deg)
     lat1, lon1 = np.ceil(lat1 + margin_deg), np.ceil(lon1 + margin_deg)
