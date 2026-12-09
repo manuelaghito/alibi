@@ -133,8 +133,9 @@ positions instead of 57.
 | Flag | Meaning |
 |------|---------|
 | `--conc-period` | `none` (default, particles only), `instantaneous` (recomputed every frame), or a period mean: `hourly` ... `12-hourly`, `daily`, `weekly`, `monthly` |
-| `--grid` | Grid the concentration is binned on: `model` (the run's ocean model cells; default when the file/URL recorded in the output opens), `auto` (a regular equal-area grid over the particles, land from GSHHG/OSM; the fallback), `norkyst`, `topaz5` |
-| `--conc-res-km` | Cell size of `--grid auto` (default: ~250 cells across) |
+| `--grid` | Grid the concentration is binned on: `model` (the run's ocean model cells; default when the file/URL recorded in the output opens), `equal-area` (also `auto`: a regular equal-area grid over the particles, land from GSHHG/OSM; the fallback), `latlon` (the same with cells of equal size in degrees, smaller in area towards the poles), `norkyst`, `topaz5` (cut to the particles' extent, unless maps on the whole grid are cached already; Export's "full grid" writes the whole grid) |
+| `--conc-res-km` | Cell size of `--grid equal-area` (default: ~250 cells across) |
+| `--conc-cell-deg` | Cell size of `--grid latlon` in degrees (default: ~250 cells across) |
 | `--zlevels`, `--no-surface-only` | Depth band boundaries (default `-50`); by default only the top band is shown |
 | `--weights FILE` | Per-particle factor on the concentration (`.npy` or text, one value per trajectory) |
 | `--conc-scale` | `log` (default, 4 decades below the max, empty cells transparent) or `linear`; also the Concentration panel's "colours" choice |
@@ -149,7 +150,7 @@ positions instead of 57.
 |------|---------|
 | `--land` | Land backdrop: `auto` (default), `gshhg`, `osm`, `model`, `norkyst`, `topaz5`; several = the first shown, the others as hidden layers |
 | `--coarse-land DEG` | Coarse GSHHG land beyond the detailed land: a lon/lat box DEG degrees beyond the particles east and west, DEG/2 north and south, from 45 a circle around them; 0: none (default: the config's `coarse_around_deg`, 10) |
-| `--coastline` | `gshhg` (default) or `osm` coastline data, for the land backdrop and the auto grid |
+| `--coastline` | `gshhg` (default) or `osm` coastline data, for the land backdrop and the equal-area grid |
 | `--projection` | `auto` (default: equal-area centred on the particles), `latlon`, or any pyproj CRS, e.g. `EPSG:3575` |
 | `--3d [EXAG]` | 3D view (napari's 2D/3D button): particles and their trajectories at their depth, with land relief and the seafloor (ETOPO1, downloaded once; within Norkyst v3 and TOPAZ5 their own seafloor); depth exaggerated EXAG times (default auto: the depth range at 5 % of the width, at most 50; adjustable in the 3D panel); without it, built at the first press of the View panel's 3D button (or napari's 2D/3D button) |
 | `--show-osm`, `--show-reader-coverage` | OSM coastline contour; outline of each reader's coverage |
@@ -255,8 +256,13 @@ Without either, there are no arrows.
 Concentrations often span several orders of magnitude, so by default the layers are
 coloured on a log10 scale spanning 4 factors of 10 below the max, with empty cells
 transparent; `--conc-scale linear` or the Concentration panel's "colours" choice switches to a
-linear scale. The colorbar shows real values either way. Colormap, gamma and limits are
-adjustable per layer in napari's layer controls.
+linear scale. The colorbar shows real values either way. Gamma and limits are adjustable
+per layer in napari's layer controls. The colormap is one per kind of map (water, sediment,
+total), the same on all its layers (every grid): picked in the Concentration panel for the
+maps selected there, or in the layer controls of any of them.
+
+The Concentration panel's water, sediment and total buttons choose the maps made at
+Compute (several at once); the species checkboxes count only for the maps chosen.
 
 ## Concentration map caching
 

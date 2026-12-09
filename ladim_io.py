@@ -11,8 +11,6 @@ from pathlib import Path
 
 import netCDF4
 import numpy as np
-import xarray as xr
-from scipy.ndimage import map_coordinates
 
 INSTANCE_DIM = "particle_instance"
 COORD_VARS = ("pid", "X", "Y", "Z", "super")
@@ -38,6 +36,91 @@ def ladim_files(path) -> list:
         return []
 
 
+def _read_file(f, entries, names, every, pid0):
+    """(output time j, rows, [values of each of names]) of each (j, i0, i1) of entries in file f"""
+    with netCDF4.Dataset(f) as d:
+        d.set_auto_mask(False)  # masked arrays made the reads ~15x slower; unwritten values: below
+        for j, i0, i1 in entries:
+            pid = d["pid"][i0:i1].astype(np.int64)
+            keep = pid % every == 0 if every > 1 else slice(None)
+            rows = (pid[keep] - pid0) // every
+            values = []
+            for n in names:
+                v = np.asarray(d[n][i0:i1], dtype=np.float32)[keep]
+                v[v == UNWRITTEN_F4] = np.nan
+                values.append(v)
+            yield j, rows, values
+
+
+def _read_files_parallel(by_file, names, every, pid0, out, seen) -> bool:
+    """_read_file of the files in processes of their own (this module run as a script; reading is
+    decompression, one core each), viewer_io.CORES at a time, into out and seen; False when not worth
+    it (one file) or a reader failed, out and seen then to be filled again"""
+    import json
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+    import os
+    from viewer_io import CORES
+    readers = int(os.environ.get("ALIBI_LADIM_READERS", CORES))  # 1: no reader processes
+    if readers < 2 or len(by_file) < 2:
+        return False
+
+    def read_exact(pipe, n):
+        buf = bytearray(n)
+        view, pos = memoryview(buf), 0
+        while pos < n:
+            got = pipe.readinto(view[pos:])
+            if not got:
+                return None
+            pos += got
+        return buf
+
+    def one(item):
+        f, entries = item
+        task = dict(file=str(f), entries=entries, names=names, every=every, pid0=pid0)
+        proc = subprocess.Popen([sys.executable, __file__, json.dumps(task)], stdout=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, bufsize=0)
+        ok = True
+        for _ in entries:
+            head = read_exact(proc.stdout, 16)
+            if head is None:
+                ok = False
+                break
+            j, n = (int(x) for x in np.frombuffer(head, np.int64))
+            data = read_exact(proc.stdout, 8 * n + 4 * n * len(names))
+            if data is None:
+                ok = False
+                break
+            rows = np.frombuffer(data, np.int64, n)
+            seen[rows] = True
+            for k, name in enumerate(names):
+                out[name][rows, j] = np.frombuffer(data, np.float32, n, 8 * n + 4 * n * k)
+        return proc.wait() == 0 and ok
+
+    print(f"LADIM: reading the files {readers} at a time", flush=True)
+    with ThreadPoolExecutor(readers) as pool:
+        ok = all(list(pool.map(one, by_file.items())))
+    if not ok:
+        print("LADIM: parallel read failed, reading the files in this process instead", flush=True)
+        for a in out.values():
+            a[:] = np.nan
+        seen[:] = False
+    return ok
+
+
+def _serve(task):
+    """the reader process of _read_files_parallel: _read_file's results to stdout"""
+    import sys
+    stdout = sys.stdout.buffer
+    for j, rows, values in _read_file(task["file"], task["entries"], task["names"], task["every"], task["pid0"]):
+        stdout.write(np.array([j, len(rows)], np.int64).data)
+        stdout.write(np.ascontiguousarray(rows, dtype=np.int64).data)
+        for v in values:
+            stdout.write(np.ascontiguousarray(v, dtype=np.float32).data)
+    stdout.flush()
+
+
 def open_ladim(path, *, step_hours: float = 1, every: int = 1, grid_file: str = None,
                start=None, end=None) -> xr.Dataset:
     """Dataset with dims (trajectory, time): lon, lat, z (negative down), super
@@ -45,6 +128,8 @@ def open_ladim(path, *, step_hours: float = 1, every: int = 1, grid_file: str = 
     step_hours: keep one output time per step; every: keep particles with
     pid % every == 0 (super scaled up to keep totals); start/end: time window
     (dates or datetimes, end included)."""
+    import xarray as xr
+    from scipy.ndimage import map_coordinates
     if grid_file is None:
         from viewer_io import _norkyst_grid_path
         grid_file = _norkyst_grid_path()
@@ -97,22 +182,15 @@ def open_ladim(path, *, step_hours: float = 1, every: int = 1, grid_file: str = 
     # column-major: each output time is written as one contiguous column (~10x faster than row-major)
     out = {n: np.full((n_rows, n_t), np.nan, dtype=np.float32, order="F") for n in names}
     seen = np.zeros(n_rows, dtype=bool)
-    open_file, d = None, None
+    by_file = {}
     for j, (_, f, i0, i1) in enumerate(index):
-        if f != open_file:
-            if d is not None:
-                d.close()
-            d, open_file = netCDF4.Dataset(f), f
-            d.set_auto_mask(False)  # masked arrays made the reads ~15x slower; unwritten values: below
-        pid = d["pid"][i0:i1].astype(np.int64)
-        keep = pid % every == 0 if every > 1 else slice(None)
-        rows = (pid[keep] - pid0) // every
-        seen[rows] = True
-        for n in names:
-            values = np.asarray(d[n][i0:i1], dtype=np.float32)[keep]
-            values[values == UNWRITTEN_F4] = np.nan
-            out[n][rows, j] = values
-    d.close()
+        by_file.setdefault(f, []).append((j, int(i0), int(i1)))
+    if not _read_files_parallel(by_file, names, every, pid0, out, seen):
+        for f, entries in by_file.items():
+            for j, rows, values in _read_file(f, entries, names, every, pid0):
+                seen[rows] = True
+                for n, v in zip(names, values):
+                    out[n][rows, j] = v
     with netCDF4.Dataset(last_file) as d:
         per = {n: np.asarray(d[n][pid0::every]) for n in per_particle}
 
@@ -128,8 +206,19 @@ def open_ladim(path, *, step_hours: float = 1, every: int = 1, grid_file: str = 
                          f"{Path(grid_file).name} ({sea.shape[1]} x {sea.shape[0]} cells): give the run's grid with --grid-file")
     lon, lat = np.full(x.shape, np.nan, np.float32), np.full(x.shape, np.nan, np.float32)
     coords = np.vstack([y[ok], x[ok]])
-    lon[ok] = map_coordinates(lon_rho, coords, order=1, mode="nearest")
-    lat[ok] = map_coordinates(lat_rho, coords, order=1, mode="nearest")
+    from concurrent.futures import ThreadPoolExecutor
+    from viewer_io import CORES
+    lon_ok, lat_ok = np.empty(coords.shape[1], np.float32), np.empty(coords.shape[1], np.float32)
+
+    def interp(c0):  # map_coordinates releases the GIL
+        c = coords[:, c0:c0 + step]
+        lon_ok[c0:c0 + step] = map_coordinates(lon_rho, c, order=1, mode="nearest")
+        lat_ok[c0:c0 + step] = map_coordinates(lat_rho, c, order=1, mode="nearest")
+
+    step = max(1, -(-coords.shape[1] // CORES))
+    with ThreadPoolExecutor(CORES) as pool:
+        list(pool.map(interp, range(0, coords.shape[1], step)))
+    lon[ok], lat[ok] = lon_ok, lat_ok
     on_sea = sea[np.clip(np.rint(y[ok]).astype(int), 0, sea.shape[0] - 1),
                  np.clip(np.rint(x[ok]).astype(int), 0, sea.shape[1] - 1)].mean()
     print(f"LADIM: positions on {Path(grid_file).name}, {100 * on_sea:.3f} % on sea cells", flush=True)
@@ -148,3 +237,9 @@ def open_ladim(path, *, step_hours: float = 1, every: int = 1, grid_file: str = 
         data, coords={"time": np.array(times, dtype="datetime64[ns]"), "trajectory": pid0 + rows * every},
         attrs={"source": "LADIM", "ladim_files": f"{index[0][1]} .. {index[-1][1].name}",
                "reader_land_binary_mask": str([str(grid_file)])})
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+    _serve(json.loads(sys.argv[1]))

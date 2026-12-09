@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -318,6 +319,10 @@ class StridedSource:
 def read(ds: xr.Dataset, var: str, rows=slice(None), times=slice(None)) -> np.ndarray:
     """ds[var] for rows (a slice) and times (a slice or one index), read as contiguous blocks of the
     file (at most ~50 M values each) when ds is a thinned subset (StridedSource)"""
+    if rows == slice(None) and times == slice(None) and ds[var].dims == ("trajectory", "time"):
+        values = _read_parallel(ds, (var,), "dense")
+        if values is not None:
+            return values
     src = ds.attrs.get("odv_source")
     if not isinstance(src, StridedSource) or (src.r_step == 1 and src.t_step == 1):
         v = ds[var].isel(trajectory=rows)
@@ -345,29 +350,207 @@ def read(ds: xr.Dataset, var: str, rows=slice(None), times=slice(None)) -> np.nd
     return np.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
+# cores the heavy steps (reading the particles, the concentration maps' cell search) may use: half of
+# this machine's, at most 8
+CORES = max(1, min(8, len(os.sched_getaffinity(0)) // 2 if hasattr(os, "sched_getaffinity") else 1))
+PAR_READ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "par_read.py")
+
+
+def _file_layout(ds: xr.Dataset, names) -> tuple | None:
+    """(path, r0, r_step, t0, t_step): where ds's rows and output times are in its netCDF file, when the
+    variables names are read straight from that one file; else None"""
+    src = ds.attrs.get("odv_source")
+    full, layout = ((src.ds, (src.r0, src.r_step, src.t0, src.t_step)) if isinstance(src, StridedSource)
+                    else (ds, (0, 1, 0, 1)))
+    path = full.encoding.get("source")
+    if not path or not os.path.isfile(path) or any(full[n].dims != ("trajectory", "time") for n in names):
+        return None
+    try:
+        import netCDF4
+        with netCDF4.Dataset(path) as nc:
+            same = (nc.dimensions["trajectory"].size == full.sizes["trajectory"]
+                    and nc.dimensions["time"].size == full.sizes["time"]
+                    and all(n in nc.variables and nc[n].dimensions == ("trajectory", "time") for n in names))
+            chunks = nc[names[0]].chunking()
+    except Exception:
+        return None
+    return (str(path), *layout, chunks[0] if isinstance(chunks, list) else 1) if same else None
+
+
+def _read_parallel(ds: xr.Dataset, names, mode: str, spans=None, on_progress=None):
+    """names ((trajectory, time) variables) of every row and output time of ds, read by CORES processes
+    (par_read.py; reading is decompression, one core each): mode dense, an array; pack, the values inside
+    spans; compact (lon, lat), first, length and the packed lon and lat; active, whether each row has a
+    position. None when it does not apply (small, not straight from one file) or a reader failed."""
+    import subprocess
+    n_rows, n_time = ds.sizes["trajectory"], ds.sizes["time"]
+    if CORES < 2 or n_rows * n_time * len(names) < 5_000_000:
+        return None
+    layout = _file_layout(ds, names)
+    if layout is None:
+        return None
+    path, r0, r_step, t0, t_step, chunk = layout
+    if n_rows * r_step * n_time * t_step * len(names) < 20_000_000:  # values decompressed
+        return None
+    # contiguous row ranges, cut at the file's chunks
+    cuts = [round((round((r0 + c * r_step) / chunk) * chunk - r0) / r_step) for c in np.linspace(0, n_rows, CORES + 1)]
+    cuts = sorted({0, n_rows, *(c for c in cuts if 0 < c < n_rows)})
+    ranges = list(zip(cuts[:-1], cuts[1:]))
+    if mode == "dense":
+        out = np.empty((n_rows, n_time), dtype=np.float32)
+    elif mode == "active":
+        out = np.empty(n_rows, dtype=np.uint8)
+    elif mode == "pack":
+        out = np.empty(spans.n_values, dtype=np.float32)
+        ends = np.append(spans.offset, spans.n_values)
+    parts = [None] * len(ranges)
+    done = [0] * len(ranges)
+    total = n_rows if mode == "compact" else out.nbytes
+
+    def read_into(pipe, view, k=None):
+        pos = 0
+        while pos < len(view):
+            n = pipe.readinto(view[pos:])
+            if not n:
+                return False
+            pos += n
+            if k is not None:
+                done[k] += n
+        return True
+
+    def run(k):
+        a, b = ranges[k]
+        task = dict(path=path, r0=r0, r_step=r_step, t0=t0, t_step=t_step, n_time=n_time, rows=(a, b),
+                    vars=list(names), mode=mode)
+        proc = subprocess.Popen([sys.executable, PAR_READ, json.dumps(task)], stdout=subprocess.PIPE,
+                                stdin=subprocess.PIPE if mode == "pack" else subprocess.DEVNULL, bufsize=0)
+        try:
+            import fcntl
+            fcntl.fcntl(proc.stdout.fileno(), 1031, 1 << 20)  # F_SETPIPE_SZ: fewer, larger reads
+        except Exception:
+            pass
+        ok = True
+        if mode == "pack":
+            proc.stdin.write(spans.first[a:b].tobytes() + spans.length[a:b].tobytes())
+            proc.stdin.close()
+        if mode == "dense":
+            ok = read_into(proc.stdout, memoryview(out[a:b]).cast("B"), k)
+        elif mode == "active":
+            ok = read_into(proc.stdout, memoryview(out[a:b]), k)
+        elif mode == "pack":
+            ok = read_into(proc.stdout, memoryview(out[ends[a]:ends[b]]).cast("B"), k)
+        else:
+            blocks = []
+            while ok and done[k] < b - a:
+                head = np.empty(2, np.int64)
+                ok = read_into(proc.stdout, memoryview(head).cast("B"))
+                if ok:
+                    rows, n_values = (int(x) for x in head)
+                    arrays = [np.empty(rows, np.int32), np.empty(rows, np.int32),
+                              np.empty(n_values, np.float32), np.empty(n_values, np.float32)]
+                    ok = all(read_into(proc.stdout, memoryview(x).cast("B")) for x in arrays)
+                    blocks.append(arrays)
+                    done[k] += rows
+            parts[k] = blocks
+        ok = proc.wait() == 0 and ok
+        parts[k] = parts[k] if ok else False
+
+    threads = [threading.Thread(target=run, args=(k,), daemon=True) for k in range(len(ranges))]
+    for th in threads:
+        th.start()
+    while any(th.is_alive() for th in threads):
+        next(th for th in threads if th.is_alive()).join(0.5)
+        if on_progress is not None and total:
+            on_progress(min(1.0, sum(done) / total))
+    if any(p is False for p in parts):
+        print(f"parallel read of {names} failed, reading them in this process instead", flush=True)
+        return None
+    if mode != "compact":
+        return out
+    blocks = [b for p in parts for b in p]
+    return tuple(np.concatenate([b[i] for b in blocks]) for i in range(4))
+
+
+def _memo_key(ds: xr.Dataset, what: str):
+    """a key for what about ds: its file (path, size, modification time) and where ds is in it; None when
+    ds is not straight from one file"""
+    src = ds.attrs.get("odv_source")
+    full = src.ds if isinstance(src, StridedSource) else ds
+    path = full.encoding.get("source")
+    if not path or not os.path.isfile(path):
+        return None
+    st = os.stat(path)
+    parts = [what, os.path.realpath(path), st.st_size, st.st_mtime_ns, repr(src) if isinstance(src, StridedSource)
+             else None, ds.sizes["trajectory"], ds.sizes["time"]]
+    for name in ("time", "trajectory"):
+        if name in ds.coords:
+            parts += [str(ds[name].values[0]), str(ds[name].values[-1])]
+    return hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:20]
+
+
+def _memo(ds: xr.Dataset, what: str, compute):
+    """compute() (a JSON value), kept per file and subset in GRID_CACHE_DIR: found again at the next
+    start-up instead of re-reading the file for seconds"""
+    key = _memo_key(ds, what)
+    path = os.path.join(GRID_CACHE_DIR, "startup_memo.json")
+    try:
+        with open(path) as f:
+            memo = json.load(f)
+    except (OSError, ValueError):
+        memo = {}
+    if key is not None and key in memo:
+        return memo[key]
+    value = compute()
+    if key is not None:
+        memo = {k: v for k, v in list(memo.items())[-499:]}
+        memo[key] = value
+        try:
+            os.makedirs(GRID_CACHE_DIR, exist_ok=True)
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w") as f:
+                json.dump(memo, f)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+    return value
+
+
 def trim_inactive_rows(ds: xr.Dataset, block: int = 200_000) -> xr.Dataset:
     """ds limited to the rows from the first to the last particle with a position in its time
     window (one contiguous range, so it stays a fast read): in a stitched file rows are in order
     of first appearance, so the particles seeded after the window are all cut. Reads lon of the
     window in blocks of rows; first the window's first and last output time only, which settle it
-    when the first row is there at the start and the last row at the end (nothing to cut)."""
+    when the first row is there at the start and the last row at the end (nothing to cut).
+    Remembered per file and window (_memo)."""
+    span = _memo(ds, "active rows", lambda: _active_span(ds, block))
+    if span is None:
+        return ds
+    first, last = span
+    ds = ds.isel(trajectory=slice(first, last + 1))
+    ds.attrs.update(odv_rows=(first, last + 1))
+    if isinstance(ds.attrs.get("odv_source"), StridedSource):
+        ds.attrs["odv_source"] = ds.attrs["odv_source"].shifted(first)
+    return ds
+
+
+def _active_span(ds: xr.Dataset, block: int):
+    """[first, last] row with a position in ds's time window; None when that is all of them"""
     n = ds.sizes["trajectory"]
     edge = [np.flatnonzero(np.isfinite(read(ds, "lon", times=i % ds.sizes["time"]))) for i in (0, -1)]
     if edge[0].size and edge[0][0] == 0 and edge[1].size and edge[1][-1] == n - 1:
-        return ds
+        return None
     first, last = None, None
-    for a in range(0, n, block):
+    active = _read_parallel(ds, ("lon",), "active")
+    if active is not None and active.any():
+        first, last = int(np.argmax(active)), n - 1 - int(np.argmax(active[::-1]))
+    for a in range(0, n, block) if active is None else ():
         active = np.flatnonzero(np.isfinite(read(ds, "lon", rows=slice(a, a + block))).any(axis=1))
         if active.size:
             first = a + int(active[0]) if first is None else first
             last = a + int(active[-1])
     if first is None:
         raise SystemExit("no particles in this time window")
-    ds = ds.isel(trajectory=slice(first, last + 1))
-    ds.attrs.update(odv_rows=(first, last + 1))
-    if isinstance(ds.attrs.get("odv_source"), StridedSource):
-        ds.attrs["odv_source"] = ds.attrs["odv_source"].shifted(first)
-    return ds
+    return [first, last]
 
 
 def bbox_particle_mask(ds: xr.Dataset, bounds: tuple) -> np.ndarray:
@@ -459,6 +642,14 @@ def seed_particle_mask(ds: xr.Dataset, lon: np.ndarray, lat: np.ndarray, workers
 COMPACT_ROW_FRACTION_THRESHOLD = 0.01
 
 
+def _sample_row_blocks(n_rows: int, n_blocks: int = 12, block: int = 8192) -> list:
+    """slices of n_blocks blocks of rows spread over n_rows (every row when that is not many more)"""
+    if n_rows <= 2 * n_blocks * block:
+        return [slice(None)]
+    starts = np.unique(np.linspace(0, n_rows - block, n_blocks).astype(int) // block * block)
+    return [slice(int(a), int(a) + block) for a in starts]
+
+
 def detect_layout(ds: xr.Dataset) -> str:
     """Return 'stitched_or_classic' or 'compact'.
 
@@ -492,24 +683,26 @@ def detect_layout(ds: xr.Dataset) -> str:
     n_samples = min(20, n_time)
     sample_idx = np.unique(np.linspace(0, n_time - 1, num=n_samples, dtype=int))
 
-    pw = ds["pid_worker"].isel(time=sample_idx).values
-    pc = ds["pid_chunk"].isel(time=sample_idx).values
-    ps = ds["pid_seq"].isel(time=sample_idx).values
+    # rows of a dozen blocks spread over the file, each read as one slice (an index array is
+    # read row by row, minutes)
+    pw, pc, ps = (np.concatenate([ds[name].isel(trajectory=rows, time=sample_idx).values
+                                  for rows in _sample_row_blocks(ds.sizes["trajectory"])])
+                  for name in ("pid_worker", "pid_chunk", "pid_seq"))
     finite = np.isfinite(pw)
 
-    # Vectorized instead of a python double loop: pack each (pw,pc,ps) triple
-    # into one float64-safe key, then count distinct finite keys per row.
-    key = pw * 1e12 + pc * 1e6 + ps
-    key = np.where(finite, key, np.nan)
-    n_distinct_per_row = np.apply_along_axis(
-        lambda row: np.unique(row[np.isfinite(row)]).size, axis=1, arr=key
-    )
-    bad_fraction = np.mean(n_distinct_per_row > 1)
+    # pack each (pw,pc,ps) triple into one float64-safe key: a row has more than one id when its
+    # largest key is above its smallest
+    key = np.where(finite, pw * 1e12 + pc * 1e6 + ps, np.nan)
+    seeded = finite.any(axis=1)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="All-NaN slice encountered")
+        several = np.nanmax(key, axis=1) > np.nanmin(key, axis=1)
+    bad_fraction = np.mean(several & seeded)
     return "compact" if bad_fraction > COMPACT_ROW_FRACTION_THRESHOLD else "stitched_or_classic"
 
 
 def validate_stitched_or_raise(ds: xr.Dataset) -> None:
-    layout = detect_layout(ds)
+    layout = _memo(ds, "layout", lambda: detect_layout(ds))
     if layout == "compact":
         raise SystemExit(
             "This file uses skip's default 'compact' rebalance layout, where "
@@ -770,6 +963,29 @@ def flat_values(arr) -> np.ndarray:
     return arr.values if isinstance(arr, Ragged) else np.asarray(arr).reshape(-1)
 
 
+def finite_extent(a, b) -> tuple | None:
+    """(a min, a max, b min, b max) over the positions where both are finite (arrays of one shape, or
+    Ragged), on CORES threads without copies; None if there are none"""
+    from concurrent.futures import ThreadPoolExecutor
+    a, b = flat_values(a).reshape(-1), flat_values(b).reshape(-1)
+    step = 5_000_000
+
+    def part(i):
+        x, y = a[i:i + step], b[i:i + step]
+        ok = np.isfinite(x) & np.isfinite(y)
+        if not ok.any():
+            return None
+        return (np.min(x, where=ok, initial=np.inf), np.max(x, where=ok, initial=-np.inf),
+                np.min(y, where=ok, initial=np.inf), np.max(y, where=ok, initial=-np.inf))
+
+    with ThreadPoolExecutor(CORES) as pool:
+        parts = [p for p in pool.map(part, range(0, len(a), step)) if p is not None]
+    if not parts:
+        return None
+    return (float(min(p[0] for p in parts)), float(max(p[1] for p in parts)),
+            float(min(p[2] for p in parts)), float(max(p[3] for p in parts)))
+
+
 def finite_positions(lon, lat) -> tuple:
     """(lon, lat) of every finite position, flat"""
     lon_v, lat_v = flat_values(lon), flat_values(lat)
@@ -813,8 +1029,11 @@ def load_compact(ds: xr.Dataset, on_progress=None) -> tuple:
     chunk_rows = int(chunks[ds["lon"].dims.index("trajectory")]) if chunks else 4096
     step = max(chunk_rows, chunk_rows * (20_000_000 // max(chunk_rows * n_time, 1)))
     firsts, lengths, lons, lats = [], [], [], []
+    par = _read_parallel(ds, ("lon", "lat"), "compact", on_progress=on_progress)
+    if par is not None:
+        firsts, lengths, lons, lats = ([x] for x in par)
     t = np.arange(n_time)
-    for i in range(0, n_rows, step):
+    for i in range(0, n_rows, step) if par is None else ():
         lon, lat = read(ds, "lon", rows=slice(i, i + step)), read(ds, "lat", rows=slice(i, i + step))
         finite = np.isfinite(lon) & np.isfinite(lat)
         has = finite.any(axis=1)
@@ -852,11 +1071,18 @@ def pack_like(spans: Spans, read_rows) -> np.ndarray:
 
 
 def estimate_fill(ds: xr.Dataset, n_samples: int = 8) -> float:
-    """about the share of (particle, output time) slots with a particle, from a few output times"""
+    """about the share of (particle, output time) slots with a particle, from a few output times
+    (remembered per file and subset, _memo)"""
+    return _memo(ds, f"fill {n_samples}", lambda: _estimate_fill(ds, n_samples))
+
+
+def _estimate_fill(ds: xr.Dataset, n_samples: int) -> float:
     n_time = ds.sizes["time"]
     ts = np.unique(np.linspace(0, n_time - 1, min(n_samples, n_time)).astype(int))
-    active = [np.count_nonzero(np.isfinite(read(ds, "lon", times=int(t)))) for t in ts]
-    return float(np.mean(active)) / max(ds.sizes["trajectory"], 1)
+    blocks = _sample_row_blocks(ds.sizes["trajectory"])
+    n_sampled = sum(len(range(*b.indices(ds.sizes["trajectory"]))) for b in blocks)
+    active = [sum(np.count_nonzero(np.isfinite(read(ds, "lon", rows=b, times=int(t)))) for b in blocks) for t in ts]
+    return float(np.mean(active)) / max(n_sampled, 1)
 
 
 class PerFrameParticles:
@@ -903,7 +1129,7 @@ class PerFrameParticles:
         """
         # compact: each particle's active output times only (Ragged), for a run with continuous release
         self.lon, self.lat = (load_compact(ds, on_progress) if compact
-                              else (ds["lon"].values, ds["lat"].values))
+                              else (read(ds, "lon"), read(ds, "lat")))
         self.time = ds["time"].values
         self._ds = ds
         # optional (trajectory,) factor on every particle's "mass" (e.g. river runoff per element)
@@ -1127,16 +1353,23 @@ class PerFrameParticles:
     def _packed(self, var: str) -> Ragged:
         """_values of every particle and output time, compact: read a block of rows at a time"""
         spans = self.lon.spans
+
+        def packed(name):
+            values = _read_parallel(self._ds, (name,), "pack", spans=spans)
+            return values if values is not None else pack_like(spans, lambda r: read(self._ds, name, rows=r))
+
         if var == "mass":
             weight_var, factor, _ = particle_weight(self._ds)
             if weight_var is None:
                 values = np.where(np.isfinite(self.lon.values), np.float32(factor), np.float32(np.nan))
             else:
-                values = pack_like(spans, lambda r: read(self._ds, weight_var, rows=r))
+                values = packed(weight_var)
                 values = values if factor == 1.0 else values * np.float32(factor)
             if self.weights is not None:
                 values = values * np.repeat(self.weights, spans.length)
             return self.lon.like(values.astype(np.float32, copy=False))
+        if var in self._ds.variables and self._ds[var].dims == ("trajectory", "time"):
+            return self.lon.like(packed(var))
         if var in self._ds.variables:
             return self.lon.like(pack_like(spans, lambda r: read(self._ds, var, rows=r)))
         return self.lon.like(np.where(np.isfinite(self.lon.values), np.float32(0), np.float32(np.nan)))
@@ -2018,8 +2251,24 @@ def build_gshhg_land_mesh(bounds: tuple, *, margin_deg: float = 0.0) -> tuple:
     polygons, or (shapely < 2.1) an equal-area raster of ~600 cells across bounds"""
     lat_min, lat_max, lon_min, lon_max = bounds
     padded = (lat_min - margin_deg, lat_max + margin_deg, lon_min - margin_deg, lon_max + margin_deg)
-    mesh = _gshhg_vector_land_mesh(max(padded[0], -90.0), min(padded[1], 90.0), padded[2], padded[3])
+    # triangulating the polygons takes a while (~15 s for Norway's coast): kept in GRID_CACHE_DIR per box
+    box = (max(padded[0], -90.0), min(padded[1], 90.0), padded[2], padded[3])
+    key = hashlib.sha1(json.dumps([COASTLINE, [round(x, 6) for x in box]]).encode()).hexdigest()[:16]
+    path = os.path.join(GRID_CACHE_DIR, f"{COASTLINE}_land_mesh_{key}.npz")
+    try:
+        with np.load(path) as cached:
+            return cached["vertices"], cached["faces"], cached["values"]
+    except (OSError, KeyError, ValueError):
+        pass
+    mesh = _gshhg_vector_land_mesh(*box)
     if mesh is not None:
+        try:
+            os.makedirs(GRID_CACHE_DIR, exist_ok=True)
+            tmp = path + f".{os.getpid()}.tmp.npz"
+            np.savez(tmp, vertices=mesh[0], faces=mesh[1], values=mesh[2])
+            os.replace(tmp, path)
+        except OSError:
+            pass
         return mesh
     x, y, x_edges, y_edges, _, sea, transformer = _auto_grid_arrays(padded, None, cells_across=600)
     lon_corner, lat_corner = transformer.transform(*np.meshgrid(x_edges, y_edges), direction="INVERSE")
@@ -2460,6 +2709,27 @@ def _load_topaz_grid(timeout_s: float = 60.0) -> tuple:
 
 
 def build_topaz_land_mesh(bounds: tuple = None, *, margin_deg: float = 0.0, outside_norkyst: bool = True) -> tuple:
+    """_build_topaz_land_mesh, kept in GRID_CACHE_DIR per box (leaving out what is inside Norkyst takes ~1.5 s)"""
+    box = None if bounds is None else [round(float(x), 6) for x in bounds]
+    key = hashlib.sha1(json.dumps([box, margin_deg, outside_norkyst]).encode()).hexdigest()[:16]
+    path = os.path.join(GRID_CACHE_DIR, f"topaz5_land_mesh_{key}.npz")
+    try:
+        with np.load(path) as cached:
+            return cached["vertices"], cached["faces"], cached["values"]
+    except (OSError, KeyError, ValueError):
+        pass
+    mesh = _build_topaz_land_mesh(bounds, margin_deg=margin_deg, outside_norkyst=outside_norkyst)
+    try:
+        os.makedirs(GRID_CACHE_DIR, exist_ok=True)
+        tmp = path + f".{os.getpid()}.tmp.npz"
+        np.savez(tmp, vertices=mesh[0], faces=mesh[1], values=mesh[2])
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return mesh
+
+
+def _build_topaz_land_mesh(bounds: tuple = None, *, margin_deg: float = 0.0, outside_norkyst: bool = True) -> tuple:
     """Same construction as build_land_mesh, but for TOPAZ5's own
     curvilinear (polar-stereographic) grid instead of Norkyst's -- meant to
     be rendered as a SEPARATE Surface layer placed BELOW the Norkyst one
@@ -2532,7 +2802,12 @@ def build_topaz_land_mesh(bounds: tuple = None, *, margin_deg: float = 0.0, outs
         np.concatenate([lat_n[0, :], lat_n[1:, -1], lat_n[-1, -2::-1], lat_n[-2:0:-1, 0]]),
     ])
     corners_lonlat = vertices[np.repeat(quad_is_land, 4)][:, ::-1]
-    inside = MplPath(perimeter).contains_points(corners_lonlat).reshape(-1, 4).all(axis=1)
+    # each corner once (neighbouring cells share them), and only those in the outline's box
+    corners, which = np.unique(corners_lonlat, axis=0, return_inverse=True)
+    in_box = np.all((corners >= perimeter.min(axis=0)) & (corners <= perimeter.max(axis=0)), axis=1)
+    corner_inside = np.zeros(len(corners), dtype=bool)
+    corner_inside[in_box] = MplPath(perimeter).contains_points(corners[in_box])
+    inside = corner_inside[which.ravel()].reshape(-1, 4).all(axis=1)
     quad_is_land[np.nonzero(quad_is_land)[0][inside]] = False
 
     return _land_quads_only(vertices, quad_is_land)
@@ -3423,14 +3698,53 @@ def auto_grid_bounds(lon, lat, pad_frac=0.05) -> tuple:
     return lat_min - dlat, lat_max + dlat, lon_min - dlon, lon_max + dlon
 
 
+# model grids the viewer crops to the particles (crop_bounds) unless their full-grid maps are cached already
+CROP_GRIDS = ("norkyst", "topaz5", "havtrykk")
+
+
+def crop_bounds(lon, lat) -> tuple:
+    """auto_grid_bounds rounded out to 0.1 degree, so the same run gives the same bounds (and cache)"""
+    lat_min, lat_max, lon_min, lon_max = auto_grid_bounds(lon, lat)
+    down, up = (lambda v: float(np.floor(v * 10) / 10)), (lambda v: float(np.ceil(v * 10) / 10))
+    return down(lat_min), up(lat_max), down(lon_min), up(lon_max)
+
+
+class FullGridStack:
+    """A (periods, cells) stack of a cropped grid read as on the same grid uncropped (full_geo): 0 in
+    sea cells outside the crop (no particles there), NaN on land. Per period (stack[p]), for export."""
+
+    def __init__(self, stack, geo, full_geo):
+        from scipy.spatial import cKDTree
+        _, self.to_full = cKDTree(full_geo["cell_xy"]).query(geo["cell_xy"])
+        self.stack, self.ndim = stack, 2
+        self.empty = np.where(np.asarray(full_geo["sea_mask"], dtype=bool), 0.0, np.nan).astype(np.float32)
+
+    def __getitem__(self, p):
+        out = self.empty.copy()
+        out[self.to_full] = np.asarray(self.stack[p], dtype=np.float32)
+        return out
+
+
 AUTO_GRID_BYTES_PER_CELL = 200  # building an auto grid: centres, land test, mesh of its sea cells
 AUTO_GRID_ASK_CELLS = 5_000_000  # the concentration panel asks before building a larger auto grid
 
 
-def _auto_grid_edges(bounds: tuple, res_m: float = None, cells_across: int = 250):
+EARTH_R = 6371007.0  # m, the sphere of the lat-lon grid
+DEG_M = np.pi / 180 * EARTH_R  # the lat-lon grid's x/y (plate carree on that sphere) per degree
+
+
+def _auto_grid_edges(bounds: tuple, res_m: float = None, cells_across: int = 250, latlon: bool = False):
     """(transformer, x_edges, y_edges) of _auto_grid_arrays"""
     from pyproj import Transformer
     lat_min, lat_max, lon_min, lon_max = bounds
+    if latlon:  # x/y are lon/lat times DEG_M; cell edges at multiples of the cell size in degrees
+        transformer = Transformer.from_crs("EPSG:4326", f"+proj=eqc +R={EARTH_R} +units=m", always_xy=True)
+        if res_m is None:
+            res_deg = max(lat_max - lat_min, lon_max - lon_min) / cells_across
+            res_m = float(np.round(res_deg, -int(np.floor(np.log10(res_deg))))) * DEG_M
+        res_deg = res_m / DEG_M
+        edges = lambda lo, hi: np.arange(np.floor(lo / res_deg), np.ceil(hi / res_deg) + 1) * res_m
+        return transformer, edges(lon_min, lon_max), edges(lat_min, lat_max)
     transformer = Transformer.from_crs(
         "EPSG:4326", f"+proj=laea +lat_0={(lat_min + lat_max) / 2} +lon_0={(lon_min + lon_max) / 2} "
         "+units=m +ellps=WGS84", always_xy=True)
@@ -3448,14 +3762,16 @@ def _auto_grid_edges(bounds: tuple, res_m: float = None, cells_across: int = 250
     return transformer, x_edges, y_edges
 
 
-def _auto_grid_arrays(bounds: tuple, res_m: float = None, visited=None, cells_across: int = 250):
+def _auto_grid_arrays(bounds: tuple, res_m: float = None, visited=None, cells_across: int = 250,
+                      latlon: bool = False):
     """Regular grid in a Lambert azimuthal equal-area projection centred on
-    bounds, so every cell has the same area. res_m None: ~250 cells across
+    bounds, so every cell has the same area (latlon: cells of equal size in
+    degrees, see _auto_grid_edges). res_m None: ~250 cells across
     the longer side. Land from roaring_landmask when installed; depth
     unknown (inf: a depth band's volume is its full thickness). visited:
     (lon, lat) of particle positions; their cells count as sea, so particles
     in a coastal cell whose centre is on land are not lost."""
-    transformer, x_edges, y_edges = _auto_grid_edges(bounds, res_m, cells_across)
+    transformer, x_edges, y_edges = _auto_grid_edges(bounds, res_m, cells_across, latlon)
     x = (x_edges[:-1] + x_edges[1:]) / 2
     y = (y_edges[:-1] + y_edges[1:]) / 2
     depth = np.full((len(y), len(x)), np.inf)
@@ -3536,8 +3852,9 @@ def _build_regular_grid_mesh_geometry(grid: str, bounds: tuple = None, res_m: fl
     4 corners taken exactly from the grid's own x/y cell edges and inverse-
     transformed to lon/lat (so the Surface reprojects per-vertex like the
     norkyst/land mesh, instead of a non-reprojectable raster Image)."""
-    if grid == "auto":
-        x, y, x_edges, y_edges, depth, sea_mask, transformer = _auto_grid_arrays(bounds, res_m, visited)
+    if grid in ("auto", "latlon"):
+        x, y, x_edges, y_edges, depth, sea_mask, transformer = _auto_grid_arrays(
+            bounds, res_m, visited, latlon=grid == "latlon")
     else:
         cmh = _import_conc_map_havtrykk()
         transformer = cmh.Transformer.from_crs(
@@ -3567,14 +3884,20 @@ def _build_regular_grid_mesh_geometry(grid: str, bounds: tuple = None, res_m: fl
 
     cell_x, cell_y = x[ii], y[jj]
     lon_c, lat_c = transformer.transform(cell_x, cell_y, direction="INVERSE")
+    dx, dy = abs(np.diff(x_edges)[0]), abs(np.diff(y_edges)[0])
+    pixel_area = float(dx * dy)
+    if grid == "latlon":  # the true area of each cell, smaller towards the poles
+        lat_e = np.deg2rad(y_edges / DEG_M)
+        pixel_area = EARTH_R ** 2 * np.deg2rad(dx / DEG_M) * np.abs(np.sin(lat_e[jj + 1]) - np.sin(lat_e[jj]))
     return {
         "vertices": vertices, "faces": faces, "n_quads": ncell,
         "center_lat": lat_c, "center_lon": lon_c,
         "h": depth[jj, ii], "sea_mask": np.ones(ncell, dtype=bool),
         "cell_xy": np.column_stack([cell_x, cell_y]), "transformer": transformer,
-        # cell area (m^2), constant for these regular grids -- used by the
+        # cell area (m^2), constant for these regular grids but latlon (per cell) -- used by the
         # stack's water-column / sediment volume conversion.
-        "pixel_area": float(abs(np.diff(x_edges)[0]) * abs(np.diff(y_edges)[0])),
+        "pixel_area": pixel_area,
+        "cell_side": float(max(dx, dy)),  # in x/y units: how far a particle in a cell can be from its centre
         # no edge_crop_cells concept here (land cells are dropped from the
         # mesh outright, not masked) -- all-False keeps the dict contract
         # consistent with the norkyst branch.
@@ -3750,6 +4073,27 @@ def _fit_full_native_index_interpolator():
     return interp_row, interp_col
 
 
+_NATIVE_INDEX_PAIR_CACHE: list = [None, None]  # [(interp_row, interp_col), interpolator of both]
+
+
+def _native_index_pair(interp_row, interp_col):
+    """one LinearNDInterpolator giving (row, col) per point, on interp_row's own triangulation (the same
+    barycentric weights, so the same values as the two apart, one simplex search instead of two); None
+    when the two do not share a triangulation"""
+    if _NATIVE_INDEX_PAIR_CACHE[0] != (id(interp_row), id(interp_col)):
+        from scipy.interpolate import LinearNDInterpolator
+        tri_r, tri_c = getattr(interp_row, "tri", None), getattr(interp_col, "tri", None)
+        same = (tri_r is not None and tri_c is not None
+                and (tri_r is tri_c or (np.array_equal(tri_r.points, tri_c.points)
+                                        and np.array_equal(tri_r.simplices, tri_c.simplices))))
+        both = None
+        if same:
+            both = LinearNDInterpolator(tri_r, np.column_stack([interp_row.values[:, 0], interp_col.values[:, 0]]),
+                                        fill_value=interp_row.fill_value)
+        _NATIVE_INDEX_PAIR_CACHE[:] = [(id(interp_row), id(interp_col)), both]
+    return _NATIVE_INDEX_PAIR_CACHE[1]
+
+
 _NORKYST_FULL_GRID_SHAPE_CACHE: list = [None]  # [(rows, cols)] or [None]
 
 
@@ -3879,7 +4223,7 @@ def product_paths(cache_path, products):
 def available_grids(model_source=None):
     """Concentration grids that can be built here: auto always, model when the
     output records its model file (or --grid-file), the HI grids when their files are here"""
-    grids = ["auto"]
+    grids = ["auto", "latlon"]
     if model_source:
         grids.append("model")
     grids.append("norkyst")  # NORKYST_GRID, or downloaded from THREDDS
@@ -3897,7 +4241,7 @@ def stack_mesh_geometry(lon, lat, *, bounds=None, margin_deg=0.0, edge_crop_cell
     particles; kept for the next call with the same arguments (the
     concentration panel recomputing, or the stack after the viewer made the layers)"""
     visited = None
-    if grid in ("auto", "model"):
+    if grid in ("auto", "latlon", "model"):
         if bounds is None:
             bounds = auto_grid_bounds(lon, lat)
         visited = finite_positions(lon, lat)
@@ -4100,8 +4444,9 @@ def build_concentration_mesh_stack(
     _progress(0.0, "building the grid")
     from scipy.spatial import cKDTree
 
-    if check is not None and grid == "auto" and res_m:
-        _, x_edges, y_edges = _auto_grid_edges(bounds if bounds is not None else auto_grid_bounds(lon, lat), res_m)
+    if check is not None and grid in ("auto", "latlon") and res_m:
+        _, x_edges, y_edges = _auto_grid_edges(bounds if bounds is not None else auto_grid_bounds(lon, lat), res_m,
+                                               latlon=grid == "latlon")
         n_cells = (len(x_edges) - 1) * (len(y_edges) - 1)
         check(n_cells * AUTO_GRID_BYTES_PER_CELL, 0, n_cells, 0)  # 0 periods: the grid alone
     geo, bounds = stack_mesh_geometry(lon, lat, bounds=bounds, margin_deg=margin_deg,
@@ -4130,11 +4475,21 @@ def build_concentration_mesh_stack(
         """Particle-steps of output times c0:c1 that fall in a cell:
         (cell_idx, z, mass, specie, output time index)"""
         lon_b, lat_b, mass_b, valid = _valid(c0, c1)
+        z_b, sp_b = z[:, c0:c1], specie[:, c0:c1]
+        if not products:  # only what the maps add up (the cell search is the cost): the species asked
+            # for, water within the depth bands, sediment at any depth
+            sp_i = np.where(np.isfinite(sp_b), sp_b, -1).astype(int)
+            sp_c = np.clip(sp_i, 0, nspecies - 1)
+            used = (sp_i >= 0) & (sp_i < nspecies)
+            if species_mask is not None:
+                used &= np.asarray(species_mask)[sp_c]
+            valid &= used & (is_sediment[sp_c] | ((z_b > z_edges[0]) & (z_b <= z_edges[-1])))
+            del sp_i, sp_c, used
         lon_f = lon_b[valid]
         lat_f = lat_b[valid]
-        z_f = z[:, c0:c1][valid]
+        z_f = z_b[valid]
         mass_f = mass_b[valid]
-        specie_f = specie[:, c0:c1][valid].astype(int)
+        specie_f = sp_b[valid].astype(int)
         col_f = np.broadcast_to(np.arange(c0, c1), lon_b.shape)[valid]
         if lon_f.size == 0:
             return np.empty(0, dtype=np.intp), z_f, mass_f, specie_f, col_f
@@ -4168,8 +4523,15 @@ def build_concentration_mesh_stack(
             lon_s, lat_s = lon_f[order], lat_f[order]
             row_raw_full = np.empty(len(lon_f), dtype=np.float32)
             col_raw_full = np.empty(len(lon_f), dtype=np.float32)
-            row_raw_full[order] = interp_row(lon_s, lat_s)
-            col_raw_full[order] = interp_col(lon_s, lat_s)
+            # row and col from one simplex search when both share a triangulation
+            both = _native_index_pair(interp_row, interp_col)
+            if both is not None:
+                rc = both(lon_s, lat_s)
+                row_raw_full[order], col_raw_full[order] = rc[:, 0], rc[:, 1]
+                del rc
+            else:
+                row_raw_full[order] = interp_row(lon_s, lat_s)
+                col_raw_full[order] = interp_col(lon_s, lat_s)
             del order, lon_s, lat_s
             row_raw = row_raw_full - np.float32(i0 + 1)
             col_raw = col_raw_full - np.float32(j0 + 1)
@@ -4297,7 +4659,7 @@ def build_concentration_mesh_stack(
             cell_idx = np.empty(n, dtype=np.intp)
             for i in range(0, n, step):
                 x_c, y_c = geo["transformer"].transform(lon_f[i:i + step], lat_f[i:i + step])
-                dist[i:i + step], cell_idx[i:i + step] = tree.query(np.column_stack([x_c, y_c]))
+                dist[i:i + step], cell_idx[i:i + step] = tree.query(np.column_stack([x_c, y_c]), workers=CORES)
             # cKDTree.query always returns the NEAREST cell regardless of how far
             # away it actually is -- a particle genuinely outside the mesh (e.g.
             # near Svalbard, well past Norkyst's real domain edge) would otherwise
@@ -4308,7 +4670,8 @@ def build_concentration_mesh_stack(
             # truly inside an ~800m cell is at most half its diagonal (~565m) from
             # the center; gating at 0.75 cells keeps a small margin (rounding/
             # projection noise) without reopening the multi-cell-away gap.
-            max_dist = 0.75 * np.sqrt(pixel_area if np.ndim(pixel_area) == 0 else pixel_area[cell_idx])
+            max_dist = (0.75 * geo["cell_side"] if "cell_side" in geo else
+                        0.75 * np.sqrt(pixel_area if np.ndim(pixel_area) == 0 else pixel_area[cell_idx]))
             in_mesh = dist <= max_dist
             lon_f, lat_f, z_f, mass_f, specie_f, col_f, cell_idx = (
                 lon_f[in_mesh], lat_f[in_mesh], z_f[in_mesh], mass_f[in_mesh],
@@ -4537,6 +4900,8 @@ def build_concentration_mesh_stack(
                       sea_mask, geo["edge_cropped"], period_centers, t_edges.values),
                      {f"{k}_max": maxima[k] for k in names}, visited.copy(), ready.copy())
 
+    if cell_assign != "native-index":
+        print(f"  cell search ({cell_assign}) on {CORES} threads", flush=True)
     if notes["snapped"]:
         print(f"  native-index snap-to-sea: {notes['snapped']} particle-timestep(s) corrected "
               f"(float32-boundary precision), {notes['snap_cm'][0]:.1f}-{notes['snap_cm'][1]:.1f} cm "
@@ -4554,8 +4919,8 @@ def build_concentration_mesh_stack(
         stats.update({f"{k}_max": maxima[k] for k in names}, z_top=z_top)
         if need_deep:
             stats["z_deep"] = z_deep
-        if grid == "auto":
-            stats["cell_size_m"] = float(np.sqrt(pixel_area))  # chosen here when res_m is None
+        if grid in ("auto", "latlon"):  # chosen here when res_m is None; latlon: in its x/y (DEG_M per degree)
+            stats["cell_size_m"] = geo["cell_side"]
     _progress(1.0, "done")
     return (geo["vertices"], geo["faces"], outs["water"], outs["sediment"], outs["total"],
             sea_mask, geo["edge_cropped"], period_centers, t_edges.values)
@@ -5021,11 +5386,11 @@ def warm_particle_lifetime_bbox_cache(lon, lat):
 _CELL_GRID = {"grid": "norkyst"}
 
 
-def set_cell_grid(grid, *, res_m=None, source=None, lon=None, lat=None):
-    """grid/res_m/source as given to build_concentration_mesh_stack; lon/lat
+def set_cell_grid(grid, *, res_m=None, source=None, lon=None, lat=None, bounds=None):
+    """grid/res_m/source/bounds as given to build_concentration_mesh_stack; lon/lat
     the same position arrays (auto/model grids are built from them)"""
     _CELL_GRID.clear()
-    _CELL_GRID.update(grid=grid, res_m=res_m, source=source, lon=lon, lat=lat)
+    _CELL_GRID.update(grid=grid, res_m=res_m, source=source, lon=lon, lat=lat, bounds=bounds)
     _CELL_LOOKUP_CACHE[:] = [None]
 
 
@@ -5037,11 +5402,13 @@ def _mesh_lookup(bounds=None, margin_deg=0.0, edge_crop_cells=0):
     build_concentration_mesh_geometry call) so a cell index produced by one
     is directly meaningful to the other."""
     from scipy.spatial import cKDTree
+    if _CELL_GRID.get("bounds") is not None:  # the bounds the maps were made on (e.g. a cropped norkyst)
+        bounds = _CELL_GRID["bounds"]
     key = (tuple(bounds) if bounds else None, edge_crop_cells)
     if _CELL_LOOKUP_CACHE[0] and _CELL_LOOKUP_CACHE[0][0] == key:
         return _CELL_LOOKUP_CACHE[0][1]
     grid, visited = _CELL_GRID["grid"], None
-    if grid in ("auto", "model"):
+    if grid in ("auto", "latlon", "model"):
         lon, lat = _CELL_GRID["lon"], _CELL_GRID["lat"]
         if bounds is None:
             bounds = auto_grid_bounds(lon, lat)
@@ -5206,7 +5573,8 @@ def rank_particles_for_cell(lon, lat, mass, times, cell_index, t_start, t_end, *
     # most half its diagonal (~565m) from the center; gating at 0.75 cells
     # keeps a small margin without reopening the multi-cell-away gap.
     area = geo["pixel_area"]
-    max_dist = 0.75 * np.sqrt(area if np.ndim(area) == 0 else area[cell_idx])
+    max_dist = (0.75 * geo["cell_side"] if "cell_side" in geo else
+                0.75 * np.sqrt(area if np.ndim(area) == 0 else area[cell_idx]))
     hit = (cell_idx == cell_index) & (dist <= max_dist)
     if not np.any(hit):
         return []

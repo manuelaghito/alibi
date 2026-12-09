@@ -57,7 +57,7 @@ from qtpy.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer  # noqa: E402
 from qtpy.QtWidgets import (  # noqa: E402
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QPushButton, QDoubleSpinBox, QComboBox,
     QCheckBox, QListWidget, QSizePolicy, QApplication, QLineEdit, QSpinBox,
-    QMessageBox, QProgressBar, QFileDialog, QGridLayout,
+    QMessageBox, QProgressBar, QFileDialog, QGridLayout, QButtonGroup,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
@@ -177,17 +177,23 @@ class _DisplayCoord:
         return both[self.axis]
 
 
-def _display_extent(row, col, block):
-    """(row min, row max, col min, col max) of the finite positions, in blocks of rows; None if none"""
-    lo_r = lo_c = np.inf
-    hi_r = hi_c = -np.inf
-    for i in range(0, row.shape[0], block):
-        r, c = row[i:i + block], col[i:i + block]
-        ok = np.isfinite(r) & np.isfinite(c)
-        if ok.any():
-            lo_r, hi_r = min(lo_r, float(r[ok].min())), max(hi_r, float(r[ok].max()))
-            lo_c, hi_c = min(lo_c, float(c[ok].min())), max(hi_c, float(c[ok].max()))
-    return None if lo_r == np.inf else (lo_r, hi_r, lo_c, hi_c)
+def to_display_xy_into(lon, lat, projection: Projection, row_out, col_out):
+    """to_display_xy into row_out, col_out (lon's shape), in blocks of rows on viewer_io.CORES threads
+    (pyproj releases the GIL); about 20 M values in work at a time, as in one block before"""
+    from concurrent.futures import ThreadPoolExecutor
+    per_row = int(np.prod(lon.shape[1:]))
+    step = max(1, 20_000_000 // viewer_io.CORES // max(per_row, 1))
+
+    def one(i):
+        row_out[i:i + step], col_out[i:i + step] = to_display_xy(lon[i:i + step], lat[i:i + step], projection)
+
+    with ThreadPoolExecutor(viewer_io.CORES) as pool:
+        list(pool.map(one, range(0, lon.shape[0], step)))
+
+
+def _display_extent(row, col, block=None):
+    """(row min, row max, col min, col max) of the finite positions; None if none"""
+    return viewer_io.finite_extent(np.asarray(row), np.asarray(col))
 
 
 def from_display_xy(row, col, projection: Projection):
@@ -436,12 +442,18 @@ def _concentration_contrast_limits(data):
     return (0.0, upper)
 
 
+# grid names shown; "auto" stays the name inside (caches, settings)
+GRID_LABEL = {"auto": "equal-area", "latlon": "lat-lon"}
+
+
 def conc_layer_name(quantity, grid, period, res_km=None, label=None):
     """Concentration layer names: "<quantity> (<grid>, <period>)", e.g. "water concentration
-    (norkyst, monthly)", "total mass (sea, auto 10km, daily)", "... (norkyst, daily, filtered)"."""
+    (norkyst, monthly)", "total mass (sea, equal-area 10km, daily)", "... (norkyst, daily, filtered)"."""
     m = re.fullmatch(r"(.*) \((.*)\)", quantity)
     quantity, qualifier = (m.group(1), m.group(2)) if m else (quantity, None)
-    grid = f"auto {res_km:g}km" if grid == "auto" and res_km else grid
+    size = {"auto": lambda: f" {res_km:g}km",
+            "latlon": lambda: f" {res_km * 1000 / viewer_io.DEG_M:.3g}°"}.get(grid) if res_km else None
+    grid = GRID_LABEL.get(grid, grid) + (size() if size else "")
     return f"{quantity} ({', '.join(p for p in (qualifier, grid, period, label) if p)})"
 
 
@@ -977,6 +989,7 @@ class ConcentrationColorbarWidget(QWidget):
         # napari version renames it, this connect would need updating --
         # not verifiable from this environment without a live napari).
         self._viewer.layers.events.reordered.connect(self._on_layer_changed)
+        self._viewer.layers.events.removed.connect(self._on_layer_changed)
         self.set_groups(groups)
 
     def set_groups(self, groups):
@@ -1007,7 +1020,7 @@ class ConcentrationColorbarWidget(QWidget):
         None if nothing in the group is currently visible."""
         entries = self._groups.get(role, [])
         layer_order = list(self._viewer.layers)
-        visible = [e for e in entries if e[1].visible]
+        visible = [e for e in entries if e[1].visible and e[1] in layer_order]
         if not visible:
             return None
         return max(visible, key=lambda e: layer_order.index(e[1]))
@@ -1229,13 +1242,17 @@ def parse_args():
                         "panel's colours choice.")
     p.add_argument("--mode", dest="conc_period", default=argparse.SUPPRESS, help=argparse.SUPPRESS,
                    choices=("particles", "instantaneous", *PERIOD_MODES))
-    p.add_argument("--grid", choices=("auto", "model", "havtrykk", "norkyst", "topaz5"), default=None,
+    p.add_argument("--grid", choices=("equal-area", "auto", "latlon", "model", "havtrykk", "norkyst", "topaz5"),
+                   default=None,
                    help="'model': the cells, land mask and depth of the ocean model "
                         "the run used, from the reader file/URL recorded in the output "
-                        "(or --grid-file). 'auto': a regular equal-area grid over the particles' "
-                        "extent (--conc-res-km), land from roaring_landmask; any output. "
-                        "Default: model when that file/URL can be opened, else auto. "
+                        "(or --grid-file). 'equal-area' (also 'auto'): a regular equal-area grid over the particles' "
+                        "extent (--conc-res-km), land from roaring_landmask; any output. 'latlon': the same with "
+                        "cells of equal size in degrees (--conc-cell-deg), so smaller in area towards the poles. "
+                        "Default: model when that file/URL can be opened, else equal-area. "
                         "norkyst/topaz5 come from THREDDS unless the config gives local files; havtrykk/topaz5 need skip (data.skip_dir). "
+                        "norkyst/topaz5/havtrykk are cut to the particles' extent, unless maps on the whole grid "
+                        "are cached already (conc_stack.py); Export's 'full grid' writes the whole grid. "
                         "PRIMARY grid conc_map_havtrykk.py bins concentration onto, only "
                         "used when --conc-period is not 'particles'. Drives the cell-ranking / "
                         "colorbar features.")
@@ -1274,7 +1291,7 @@ def parse_args():
     p.add_argument("--" + codecs.decode("xsq", "rot13"), dest="sprite", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--coastline", choices=("gshhg", "osm"), default="gshhg",
                    help="roaring_landmask's coastline data, for the 'gshhg' land backdrop (then named "
-                        "'land (OSM)' with osm) and the auto grid's land mask: gshhg (GSHHG full resolution, "
+                        "'land (OSM)' with osm) and the equal-area grid's land mask: gshhg (GSHHG full resolution, "
                         "~100 m) or osm (OpenStreetMap, finer; ~1 GB more memory while loaded).")
     p.add_argument("--land", choices=("auto", "gshhg", "osm", "model", "norkyst", "topaz5"), nargs="+",
                    default=["auto"],
@@ -1313,7 +1330,10 @@ def parse_args():
                    help="Load 1 particle in N, each weighing N times more (default 1: all).")
     p.add_argument("--ladim-grid", dest="grid_file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     p.add_argument("--conc-res-km", type=float, default=None,
-                   help="Cell size of --grid auto in km (default: ~250 cells across the "
+                   help="Cell size of --grid equal-area in km (default: ~250 cells across the "
+                        "particles' extent).")
+    p.add_argument("--conc-cell-deg", type=float, default=None,
+                   help="Cell size of --grid latlon in degrees (default: ~250 cells across the "
                         "particles' extent).")
     p.add_argument("--conc-res-deg", type=float, default=0.01,
                    help="Concentration overlay's resampled lat/lon raster resolution "
@@ -1533,6 +1553,10 @@ def parse_args():
                         "app was doing, plus faulthandler native-crash dumps). "
                         "Default: ./alibi_logs/alibi_<timestamp>.log")
     args = p.parse_args()
+    if args.grid == "equal-area":  # "auto" inside
+        args.grid = "auto"
+    if args.grid == "latlon":  # inside, its cell size as for the equal-area grid: in its x/y, km
+        args.conc_res_km = args.conc_cell_deg * viewer_io.DEG_M / 1000 if args.conc_cell_deg else None
     if args.conc_period == "none":  # "particles" inside the viewer (and old --conc-period)
         args.conc_period = "particles"
     return args
@@ -2749,6 +2773,43 @@ SHIFT_CLICK_HINT = ("Tip: Shift+click a concentration cell to rank the particles
                     "Ctrl+Shift+click ranks over the other time window (whole run / period shown).")
 
 
+class ParticlesChoice(QWidget):
+    """Two buttons side by side, "all" and "only filtered", the chosen one pressed (blue). "only filtered"
+    can be clicked only while a filter is set (set_active); without one "all" is shown, and the choice
+    comes back when a filter is set again. isChecked/toggled: "only filtered" chosen."""
+
+    def __init__(self, only=False, tip=None):
+        super().__init__()
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(2)
+        self.all, self.only = QPushButton("all"), QPushButton("only filtered")
+        group = QButtonGroup(self)
+        for b in (self.all, self.only):
+            b.setCheckable(True)
+            b.setMinimumWidth(0)
+            if tip:
+                b.setToolTip(tip)
+            group.addButton(b)
+            row.addWidget(b, 1)
+        self._wanted = only
+        self.all.setChecked(True)
+        self.only.setEnabled(False)
+        self.only.clicked.connect(lambda: setattr(self, "_wanted", True))
+        self.all.clicked.connect(lambda: setattr(self, "_wanted", False))
+        self.toggled = self.only.toggled
+        self.isChecked = self.only.isChecked
+
+    def set_active(self, active, quiet=False):
+        """a filter set or not; quiet: without the toggled signal"""
+        if active == self.only.isEnabled():
+            return
+        self.only.setEnabled(active)
+        was = self.only.blockSignals(quiet)
+        (self.only if active and self._wanted else self.all).setChecked(True)
+        self.only.blockSignals(was)
+
+
 class CellKmBox(QDoubleSpinBox):
     """Cell size in km: the arrows step by 1 km above 1 km and by 0.1 km below; 0 is auto"""
 
@@ -2799,8 +2860,9 @@ class ConcentrationSettingsWidget(QWidget):
             rows[name] = (label, widget)
 
         self.grid = QComboBox()
-        self.grid.addItems(grids)
-        self.grid.setCurrentText(grid)
+        for g in grids:
+            self.grid.addItem(GRID_LABEL.get(g, g), g)
+        self.grid.setCurrentIndex(self.grid.findData(grid))
         add_row("grid", self.grid, "The cells the particles' mass is binned on")
         self.res_km = CellKmBox()
         self.res_km.setKeyboardTracking(False)  # a typed value on Enter or leaving the box
@@ -2808,8 +2870,22 @@ class ConcentrationSettingsWidget(QWidget):
         self.res_km.setDecimals(2)
         self.res_km.setSuffix(" km")
         self.res_km.setSpecialValueText("auto")  # shown for 0
-        self.res_km.setValue(res_km or 0)
-        add_row("cell size", self.res_km, "Cell size of the auto grid; auto: ~250 cells across the particles")
+        self.res_km.setValue(res_km or 0 if grid != "latlon" else 0)
+        self.res_deg = QDoubleSpinBox()
+        self.res_deg.setKeyboardTracking(False)
+        self.res_deg.setRange(0, 10)
+        self.res_deg.setDecimals(3)
+        self.res_deg.setSingleStep(0.01)
+        self.res_deg.setSuffix("°")
+        self.res_deg.setSpecialValueText("auto")  # shown for 0
+        self.res_deg.setValue(res_km * 1000 / viewer_io.DEG_M if res_km and grid == "latlon" else 0)
+        cell_size = QWidget()
+        cell_row = QHBoxLayout(cell_size)
+        cell_row.setContentsMargins(0, 0, 0, 0)
+        cell_row.addWidget(self.res_km)
+        cell_row.addWidget(self.res_deg)
+        add_row("cell size", cell_size, "Cell size of the equal-area grid (km) or the lat-lon grid (degrees); "
+                                        "auto: ~250 cells across the particles")
 
         self.land = QComboBox()
         self.land.addItem("the grid's", "grid")
@@ -2819,16 +2895,18 @@ class ConcentrationSettingsWidget(QWidget):
             self.land.addItem({"norkyst": "Norkyst", "topaz5": "TOPAZ5"}.get(land, land), land)
         self.land.setCurrentIndex(self.land.findData(land))
         add_row("land", self.land, "Land drawn over the concentration: the grid's own land mask, or a coastline "
-                                   "(GSHHG ~100 m, OpenStreetMap finer), which is also the auto grid's land")
+                                   "(GSHHG ~100 m, OpenStreetMap finer), which is also the equal-area grid's land")
 
         def grid_changed(g):
-            for widget in rows["cell size"]:  # only the auto grid has a cell size to choose
-                widget.setVisible(g == "auto")
+            for widget in rows["cell size"]:  # only the equal-area and lat-lon grids have a cell size to choose
+                widget.setVisible(g in ("auto", "latlon"))
+            self.res_km.setVisible(g == "auto")
+            self.res_deg.setVisible(g == "latlon")
             own = g in GRID_LAND  # norkyst, topaz5 and model have their own land
             self.land.model().item(0).setEnabled(own)
             if not own and self.land.currentData() == "grid":
                 self.land.setCurrentIndex(self.land.findData(coastline))
-        self.grid.currentTextChanged.connect(grid_changed)
+        self.grid.currentIndexChanged.connect(lambda _: grid_changed(self.grid.currentData()))
         grid_changed(grid)
 
         self.mode = QComboBox()
@@ -2864,17 +2942,30 @@ class ConcentrationSettingsWidget(QWidget):
         self.species = [QCheckBox(name) for name in species]
         for box in self.species:
             box.setChecked(True)
+        # the maps made: water, sediment, total (pressed: blue); each uses its own species
+        maps_row = QHBoxLayout()
+        maps_row.setContentsMargins(0, 0, 0, 0)
+        maps_row.setSpacing(2)
+        self.maps = {}
+        for kind, tip in (("water", "Water concentration: the water species, in the depth range"),
+                          ("sediment", "Sediment concentration: the sediment species"),
+                          ("total", f"{TOTAL_LABEL.capitalize()} per area: the chosen species, water ones in "
+                                    "the depth range")):
+            button = QPushButton(kind)
+            button.setCheckable(True)
+            button.setMinimumWidth(0)
+            button.setToolTip(tip + ". Several can be made at once")
+            button.setChecked(kind == "water" or (kind == "sediment" and all(self._is_sediment)))
+            button.toggled.connect(self._maps_changed)
+            maps_row.addWidget(button, 1)
+            self.maps[kind] = button
+        self.maps["sediment"].setEnabled(any(self._is_sediment))
+        self.maps["water"].setEnabled(not all(self._is_sediment))
+        add_row("maps", maps_row, "The maps made at Compute")
+        self._cmaps = {kind: CONC_COLORMAP for kind in self.maps}  # the layers start with it
         if len(species) > 1:
             species_box = QVBoxLayout()
             species_box.setContentsMargins(0, 0, 0, 0)
-            pick_row = QHBoxLayout()
-            for label, pick in (("all", lambda sed: True), ("water", lambda sed: not sed),
-                                ("sediment", lambda sed: sed)):
-                button = QPushButton(label)
-                button.setMinimumWidth(0)
-                button.clicked.connect(lambda _=False, pick=pick: self._check(pick))
-                pick_row.addWidget(button)
-            species_box.addLayout(pick_row)
             checks = QGridLayout()
             checks.setSpacing(2)
             for i, box in enumerate(self.species):
@@ -2883,10 +2974,7 @@ class ConcentrationSettingsWidget(QWidget):
             add_row("species", species_box)
             rows["species"][0].setAlignment(Qt.AlignLeft | Qt.AlignTop)
 
-        self.only_filtered = QPushButton("all particles")
-        self.only_filtered.setCheckable(True)
-        self.only_filtered.toggled.connect(
-            lambda on: self.only_filtered.setText("filtered particles" if on else "all particles"))
+        self.only_filtered = ParticlesChoice(only=False)
         add_row("particles", self.only_filtered, "All particles, or only those the Filter panel's filters "
                                                  "show now (not the Play thinning)")
 
@@ -2898,18 +2986,19 @@ class ConcentrationSettingsWidget(QWidget):
             colours = QHBoxLayout()
             colours.setContentsMargins(0, 0, 0, 0)
             colours.addWidget(self.log_scale, 1)
+            self._on_colormap = on_colormap
             if on_colormap is not None:
                 self.colormap = _colormap_combo(first="default")
-                self.colormap.setCurrentText(CONC_COLORMAP)  # before connecting: the layers start with it
-                self.colormap.setToolTip("Colormap of the concentration layers; default: water and sediment "
-                                         "each their own. Applies at once")
-                self.colormap.currentIndexChanged.connect(
-                    lambda i: on_colormap(None if i == 0 else self.colormap.currentText()))
+                self.colormap.setCurrentText(CONC_COLORMAP)  # before connecting
+                self.colormap.setToolTip("Colormap of the maps selected above (all their layers, every grid); "
+                                         "default: each its own. Applies at once")
+                self.colormap.currentIndexChanged.connect(self._colormap_picked)
                 colours.addWidget(self.colormap, 1)
             add_row("colours", colours, f"log: over {LOG_DECADES} factors of 10 below the max, empty "
                                         "cells transparent. Applies at once, no Compute needed")
             self.log_scale.setToolTip(rows["colours"][0].toolTip())
 
+        self._maps_changed()
         row = QHBoxLayout()
         self.apply_button = QPushButton("Compute")
         self.apply_button.setToolTip("Compute the maps with these settings (the colours apply at once)")
@@ -2925,6 +3014,9 @@ class ConcentrationSettingsWidget(QWidget):
                                           "the shown period (cells with mass)")
             self.export_button.clicked.connect(self._start_export)
             row.addWidget(self.export_button)
+            self.full_grid = QCheckBox("full grid")
+            self.full_grid.setToolTip("Export NetCDF on the whole grid, not cut to the cells the particles reach")
+            row.addWidget(self.full_grid)
         lay.addLayout(row)
         self.progress = QProgressBar()
         self.progress.setRange(0, 1000)
@@ -2955,7 +3047,8 @@ class ConcentrationSettingsWidget(QWidget):
 
         def work():
             try:
-                text = self._export(path, progress=lambda frac, t: self._queue.put(("progress", frac, t)))
+                text = self._export(path, progress=lambda frac, t: self._queue.put(("progress", frac, t)),
+                                    full=self.full_grid.isChecked())
             except (Exception, SystemExit):  # SystemExit: e.g. THREDDS unreachable
                 import traceback
                 log("concentration export failed:\n" + traceback.format_exc())
@@ -2965,18 +3058,45 @@ class ConcentrationSettingsWidget(QWidget):
         threading.Thread(target=work, daemon=True).start()
         self._timer.start(100)
 
-    def _check(self, pick):
-        for i, sed in enumerate(self._is_sediment):
-            self.species[i].setChecked(pick(sed))
+    def _selected_maps(self):
+        return [kind for kind, button in self.maps.items() if button.isChecked()]
+
+    def _maps_changed(self, _=None):
+        """the species only of the maps chosen can be picked; the colormap shown: the first map's"""
+        chosen = self._selected_maps()
+        for box, sed in zip(self.species, self._is_sediment):
+            box.setEnabled("total" in chosen or ("sediment" if sed else "water") in chosen)
+        if getattr(self, "colormap", None) is not None and chosen:
+            self.show_colormap(chosen[0], self._cmaps[chosen[0]])
+
+    def _colormap_picked(self, i):
+        name = None if i == 0 else self.colormap.currentText()
+        kinds = self._selected_maps()
+        for kind in kinds:
+            self._cmaps[kind] = name
+        self._on_colormap(kinds, name)
+
+    def show_colormap(self, kind, name):
+        """kind's colormap is name (None: its own), e.g. set from the layer controls"""
+        self._cmaps[kind] = name
+        chosen = self._selected_maps()
+        if getattr(self, "colormap", None) is not None and chosen and chosen[0] == kind:
+            was = self.colormap.blockSignals(True)
+            if name is None:
+                self.colormap.setCurrentIndex(0)
+            elif self.colormap.findText(name) >= 0:
+                self.colormap.setCurrentText(name)
+            self.colormap.blockSignals(was)
 
     def settings(self):
-        mask = np.array([box.isChecked() for box in self.species])
-        grid = self.grid.currentText()
+        mask = np.array([box.isChecked() and box.isEnabled() for box in self.species])
+        grid = self.grid.currentData()
         return {"mode": self.mode.currentText(), "grid": grid,
-                "res_km": (self.res_km.value() or None) if grid == "auto" else None,
+                "res_km": ((self.res_km.value() or None) if grid == "auto" else
+                           (self.res_deg.value() * viewer_io.DEG_M / 1000 or None) if grid == "latlon" else None),
                 "grid_file": self._model_source if grid == "model" else None,
                 "depth_range": (self.top.value(), None if self.to_floor.isChecked() else self.bottom.value()),
-                "species_mask": mask, "only_filtered": self.only_filtered.isChecked(),
+                "species_mask": mask, "maps": self._selected_maps(), "only_filtered": self.only_filtered.isChecked(),
                 "coastline": (self.land.currentData() if self.land.currentData() in viewer_io.COASTLINE_NAMES
                               else self._coastline),
                 "land": self.land.currentData()}
@@ -2987,8 +3107,11 @@ class ConcentrationSettingsWidget(QWidget):
         if depth is not None and depth[1] is not None and depth[1] <= depth[0]:
             self.status.setText("The bottom must be deeper than the top.")
             return
+        if settings.get("maps") == []:
+            self.status.setText("Pick at least one map: water, sediment or total.")
+            return
         if not settings["species_mask"].any():
-            self.status.setText("Pick at least one species.")
+            self.status.setText("Pick at least one species of the maps chosen.")
             return
         self._running = True
         if self.on_busy is not None:
@@ -3012,7 +3135,7 @@ class ConcentrationSettingsWidget(QWidget):
                 raise viewer_io.Aborted()
             available = viewer_io.memory_available_bytes()
             if n_periods == 0:  # an auto grid, before building it
-                log(f"concentration panel: auto grid of {n_cells:,} cells, estimated {n_bytes / 1e9:.2f} GB "
+                log(f"concentration panel: equal-area grid of {n_cells:,} cells, estimated {n_bytes / 1e9:.2f} GB "
                     f"memory (available {available / 1e9 if available else float('nan'):.1f} GB)")
                 problems = []
                 if n_cells > viewer_io.AUTO_GRID_ASK_CELLS:
@@ -4816,7 +4939,7 @@ def make_concentration_layers(viewer, ds, frames: viewer_io.PerFrameParticles, a
     """
     bounds = tuple(args.passing_bounds) if args.passing_bounds else None
     if args.conc_period == "particles":
-        if args.grid in ("norkyst", "auto", "model"):
+        if args.grid in ("norkyst", "auto", "latlon", "model"):
             # nothing shown until the concentration panel's first Apply
             return _make_concentration_layers_mesh(viewer, ds, frames, args, bounds, projection)
         return ((lambda t_index: None), (lambda t_index: None), (lambda cell_index: None),
@@ -4830,7 +4953,7 @@ def make_concentration_layers(viewer, ds, frames: viewer_io.PerFrameParticles, a
     # The instantaneous mesh helper is still norkyst-only (its own
     # instantaneous_concentration_mesh_frame bins on the norkyst grid), so
     # non-norkyst instantaneous falls through to the raster path.
-    if args.grid in ("norkyst", "auto", "model") or args.conc_period in PERIOD_MODES:
+    if args.grid in ("norkyst", "auto", "latlon", "model") or args.conc_period in PERIOD_MODES:
         return _make_concentration_layers_mesh(viewer, ds, frames, args, bounds, projection)
 
     if args.conc_period in ("daily", "weekly", "monthly"):
@@ -5055,7 +5178,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
     """
     # instantaneous on auto/model grids: precomputed too, one bin per output time
     lazy = args.conc_period == "particles"
-    if lazy or args.conc_period in PERIOD_MODES or args.grid in ("auto", "model"):
+    if lazy or args.conc_period in PERIOD_MODES or args.grid in ("auto", "latlon", "model"):
         cache_params = {
             "mode": args.conc_period, "zlevels": args.zlevels, "surface_only": args.surface_only,
             "bounds": bounds, "edge_crop_cells": args.edge_crop_cells, "grid": args.grid,
@@ -5063,8 +5186,22 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             "res_km": args.conc_res_km, "grid_file": args.grid_file,
             "weights": (str(args.weights.resolve()), args.weights.stat().st_mtime) if args.weights else None,
             **getattr(args, "subset_key", {}),
-            **({"coastline": args.coastline} if args.coastline != "gshhg" and args.grid == "auto" else {}),
+            **({"coastline": args.coastline} if args.coastline != "gshhg" and args.grid in ("auto", "latlon") else {}),
         }
+
+        def _grid_bounds(grid, params):
+            """The bounds a grid's maps are made on: --passing-bounds; else norkyst/topaz5/havtrykk cropped
+            to the particles, unless their full-grid maps are cached already (e.g. by conc_stack.py)"""
+            if bounds is not None or grid not in viewer_io.CROP_GRIDS or getattr(args, "extra_grid", False):
+                return bounds
+            full = dict(params, bounds=None)
+            if (viewer_io.load_concentration_cache(viewer_io.concentration_cache_path(args.input, "mesh", full),
+                                                   args.input) is not None
+                    or _whole_file_cache(args, full)[1] is not None):
+                return None
+            return viewer_io.crop_bounds(frames.lon, frames.lat)
+
+        cache_params["bounds"] = _grid_bounds(args.grid, cache_params)
         stats = None
         if lazy:
             vertices = faces = None
@@ -5095,13 +5232,15 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                 # concentration panel (progress, Abort), saved to the cache there
                 log(f"Building the {args.grid} grid; the {args.conc_period} concentration follows in the background")
                 geo, _ = viewer_io.stack_mesh_geometry(
-                    frames.lon, frames.lat, bounds=bounds, edge_crop_cells=args.edge_crop_cells, grid=args.grid,
+                    frames.lon, frames.lat, bounds=cache_params["bounds"], edge_crop_cells=args.edge_crop_cells,
+                    grid=args.grid,
                     res_m=args.conc_res_km * 1000 if args.conc_res_km else None, source=args.grid_file)
                 vertices, faces = geo["vertices"], geo["faces"]
                 sea_mask, edge_cropped = geo["sea_mask"], geo["edge_cropped"]
                 water_stack = None
         # everything that changes when the concentration panel recomputes
-        st = {"mode": args.conc_period, "grid": args.grid, "res_km": args.conc_res_km}
+        st = {"mode": args.conc_period, "grid": args.grid, "res_km": args.conc_res_km,
+              "bounds": cache_params["bounds"]}
 
         label = getattr(args, "layer_label", None)
 
@@ -5148,12 +5287,12 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             shown.clear()
             log(f"concentration: drawing {int(keep.sum())} of {len(keep)} cells (the others never get mass)")
 
-        def _period_values(key, p):
+        def _period_values(key, p, s=st):
             if key == "total_sea":
-                return np.where(st["real_sea"], st["total"][p], 0.0)
+                return np.where(s["real_sea"], s["total"][p], 0.0)
             if key == "total_land":
-                return np.where(st["real_land"], st["total"][p], 0.0)
-            return st[key][p]
+                return np.where(s["real_land"], s["total"][p], 0.0)
+            return s[key][p]
 
         # (layer, key in st, name suffix, colormap, gamma)
         layer_specs = [
@@ -5166,9 +5305,32 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
              TOTAL_MASS_GAMMA),
         ]
         layers = {key: None for key, *_ in layer_specs}
+        # the layers of grids computed before, hidden but kept (shown again from the layer list): each
+        # {"grid": (grid, res_km, bounds), "layers": {key: layer}, "st": its maps, "shown": {key: period}}
+        kept = []
         highlight = [lambda cell_index: None]
 
-        def _add_layers(vertices, faces, sea_mask, edge_cropped, mode):
+        sed_species = [n.lower().startswith("sed") for n in viewer_io.species_names(ds)]
+
+        def _wanted(key, wanted, settings=None):
+            """a layer to have: asked for (the panel's maps, else the command line), and for water/sediment
+            some of its species chosen"""
+            settings = settings or {}
+            if settings.get("maps") is not None and key in ("water", "sediment", "total"):
+                wanted = key in settings["maps"]
+            species_mask = settings.get("species_mask")
+            if not wanted or key not in ("water", "sediment") or species_mask is None:
+                return wanted
+            return any(on and sed == (key == "sediment") for on, sed in zip(species_mask, sed_species))
+
+        def _new_layer(key, suffix, cmap, gamma, mesh, mode):
+            return viewer.add_surface(
+                (*mesh, np.zeros(len(mesh[0]))),
+                name=conc_layer_name(suffix, st["grid"], mode, st["res_km"], label),
+                colormap=cmap, gamma=_conc_gamma(gamma), opacity=CONCENTRATION_OPACITY,
+            )
+
+        def _add_layers(vertices, faces, sea_mask, edge_cropped, mode, settings=None):
             """Creates the layers, or puts a new mesh in them"""
             st["real_sea"] = sea_mask & ~edge_cropped
             st["real_land"] = (~sea_mask) & ~edge_cropped
@@ -5180,19 +5342,15 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             for key, wanted, suffix, cmap, gamma in layer_specs:
                 if layers[key] is not None:
                     layers[key].data = (mesh_vertices, faces, np.zeros(len(mesh_vertices)))
-                elif wanted:
-                    layers[key] = viewer.add_surface(
-                        (mesh_vertices, faces, np.zeros(len(mesh_vertices))),
-                        name=conc_layer_name(suffix, st["grid"], mode, st["res_km"], label),
-                        colormap=cmap, gamma=_conc_gamma(gamma), opacity=CONCENTRATION_OPACITY,
-                    )
+                elif _wanted(key, wanted, settings):
+                    layers[key] = _new_layer(key, suffix, cmap, gamma, (mesh_vertices, faces), mode)
             if hasattr(highlight[0], "set_vertices"):
                 highlight[0](None)
                 highlight[0].set_vertices(vertices)
             else:
                 highlight[0] = _make_cell_highlight_layer(viewer, vertices, projection)
 
-        def _set_limits():
+        def _set_limits(layers=layers, st=st):
             for key, layer in layers.items():
                 if layer is not None:
                     # max of the log stack = log of the max; total's max bounds its sea/land parts
@@ -5237,11 +5395,26 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                             values = _conc_display(np.asarray(_period_values(key, p))[st["keep"]])
                         _set_values(layer, values)
                         shown[key] = p
+            for entry in list(kept):
+                ks = entry["st"]
+                p = int(ks["period_idx"][t_index])
+                for key, layer in list(entry["layers"].items()):
+                    if layer not in viewer.layers:  # deleted from the layer list
+                        del entry["layers"][key]
+                    elif layer.visible and entry["shown"].get(key) != p:
+                        if ks.get("ready") is not None and not ks["ready"][p]:
+                            values = np.full(int(ks["keep"].sum()), np.nan)
+                        else:
+                            values = _conc_display(np.asarray(_period_values(key, p, ks))[ks["keep"]])
+                        _set_values(layer, values, ks.get("kept_mesh"))
+                        entry["shown"][key] = p
+                if not entry["layers"]:
+                    kept.remove(entry)
 
-        def _set_values(layer, values):
+        def _set_values(layer, values, mesh=None):
             """the cells' values, the empty ones (NaN) left out of the mesh: drawn transparent in 2D,
             but black in 3D (napari's lighting)"""
-            mesh = st.get("kept_mesh")
+            mesh = st.get("kept_mesh") if mesh is None else mesh
             if mesh is None or len(mesh[0]) != 4 * len(values):
                 layer.vertex_values = np.repeat(values, 4)
                 return
@@ -5282,11 +5455,12 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             if filter_key is not None:
                 params["particle_filter"] = filter_key
             params.pop("coastline", None)
-            if settings.get("coastline", "gshhg") != "gshhg" and settings["grid"] == "auto":
+            if settings.get("coastline", "gshhg") != "gshhg" and settings["grid"] in ("auto", "latlon"):
                 params["coastline"] = settings["coastline"]  # only the auto grid's land uses it
             if settings["depth_range"] is not None:
                 params.update(zlevels=None, surface_only=False, depth_range=list(settings["depth_range"]),
                               species=[bool(x) for x in settings["species_mask"]])
+            params["bounds"] = _grid_bounds(settings["grid"], params)
             return params
 
         def compute(settings, progress=None, check=None, partial=None, t_index=None):
@@ -5297,6 +5471,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             settings["filter_text"] = filter_text
             if filter_text:
                 log(f"concentration panel: only the filtered particles ({filter_text})")
+            grid_bounds = cache_params_for(settings, filter_key)["bounds"]
             path = cache_path_for(settings, filter_key)
             cached = viewer_io.load_concentration_cache(path, args.input)
             if cached is None and filter_key is None and not settings.get("cache_path"):
@@ -5308,7 +5483,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                                                  "total_mass_stack", "sea_mask", "edge_cropped",
                                                  "period_centers", "t_edges"))
                 return {"out": out, "stats": _stack_stats(cached), "cache_path": path, "cached": True,
-                        "keep": _visited_cells(out[4]), "particle_filter": particle_filter}
+                        "keep": _visited_cells(out[4]), "particle_filter": particle_filter, "bounds": grid_bounds}
             missing = [v for v in ("z", "mass", "specie") if v not in frames.extra]
             advice = viewer_io.load_memory_advice(
                 len(missing) * 4 * frames.n_slots, **_load_steps(ds, getattr(args, "every", 1)),
@@ -5332,7 +5507,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                 frames.lon, frames.lat, frames.extra["z"], mass, frames.extra["specie"],
                 frames.time, viewer_io.species_names(ds),
                 period="step" if settings["mode"] == "instantaneous" else settings["mode"],
-                bounds=bounds, edge_crop_cells=args.edge_crop_cells, grid=settings["grid"],
+                bounds=grid_bounds, edge_crop_cells=args.edge_crop_cells, grid=settings["grid"],
                 cell_assign=args.cell_assign, res_m=settings["res_km"] * 1000 if settings["res_km"] else None,
                 source=settings["grid_file"], depth_range=settings["depth_range"],
                 species_mask=settings["species_mask"],
@@ -5346,23 +5521,57 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                     {"out": out, "stats": so_far, "keep": visited.copy(), "ready": ready.copy()})),
             )
             return {"out": out, "stats": stats, "cache_path": path, "cached": False, "keep": _visited_cells(out[4]),
-                    "particle_filter": particle_filter}
+                    "particle_filter": particle_filter, "bounds": grid_bounds}
 
         def apply(result, settings, t_index):
             """Swap in compute()'s result (GUI thread); a result with "ready" is a partial one:
             only those periods are shown, the others stay empty until the next"""
             vertices, faces, water, sediment, total, sea_mask, edge_cropped, centers, edges = result["out"]
-            new_grid = (settings["grid"], settings["res_km"]) != (st["grid"], st["res_km"])
+            grid_key = (settings["grid"], settings["res_km"], result.get("bounds"))
+            new_grid = grid_key != (st["grid"], st["res_km"], st.get("bounds"))
+            if new_grid and "water" in st and any(layer is not None for layer in layers.values()):
+                # keep this grid's layers and maps, hidden; a grid kept before gets its layers back
+                kept.append({"grid": (st["grid"], st["res_km"], st.get("bounds")), "shown": {},
+                             "layers": {k: layer for k, layer in layers.items() if layer is not None},
+                             "st": {k: st[k] for k in ("water", "sediment", "total", "period_idx", "keep",
+                                                       "kept_mesh", "real_sea", "real_land", "ready", "stats")
+                                    if k in st}})
+                for k in layers:
+                    if layers[k] is not None:
+                        layers[k].visible = False
+                    layers[k] = None
+                back = next((e for e in kept if e["grid"] == grid_key), None)
+                if back is not None:
+                    kept.remove(back)
+                    layers.update(back["layers"])
+                    st["restored"] = list(back["layers"].values())  # shown once its maps are in
             if "water" in st and (new_grid or len(sea_mask) != st["n_cells"]):
-                _add_layers(vertices, faces, sea_mask, edge_cropped, settings["mode"])
+                _add_layers(vertices, faces, sea_mask, edge_cropped, settings["mode"], settings)
             if new_grid:
-                st["grid"], st["res_km"] = settings["grid"], settings["res_km"]
+                st["grid"], st["res_km"], st["bounds"] = settings["grid"], settings["res_km"], result.get("bounds")
                 args.grid, args.conc_res_km, args.grid_file = settings["grid"], settings["res_km"], settings["grid_file"]
                 viewer_io.set_cell_grid(args.grid, res_m=args.conc_res_km * 1000 if args.conc_res_km else None,
-                                        source=args.grid_file, lon=frames.lon, lat=frames.lat)
+                                        source=args.grid_file, lon=frames.lon, lat=frames.lat, bounds=st["bounds"])
             if "water" not in st:
-                _add_layers(vertices, faces, sea_mask, edge_cropped, settings["mode"])
+                _add_layers(vertices, faces, sea_mask, edge_cropped, settings["mode"], settings)
             _install(water, sediment, total, centers, edges, result["stats"], keep=result.get("keep"))
+            for layer in st.pop("restored", []):
+                layer.visible = True
+            # the maps chosen (water, sediment, total) and their species: a layer made for each one now
+            # wanted, one not wanted hidden (no layer for an empty map); set when the choice changes, so a
+            # layer hidden by hand stays hidden
+            before = st.get("settings") or {}
+            choice = lambda x: ([bool(v) for v in x["species_mask"]] if x.get("species_mask") is not None else None,
+                                x.get("maps"))
+            if not before or choice(before) != choice(settings):
+                for key, wanted, suffix, cmap, gamma in layer_specs:
+                    if key not in ("water", "sediment", "total"):
+                        continue
+                    if layers[key] is None and _wanted(key, wanted, settings) and st.get("kept_mesh") is not None:
+                        layers[key] = _new_layer(key, suffix, cmap, gamma, st["kept_mesh"], settings["mode"])
+                        shown.pop(key, None)
+                    elif layers[key] is not None:
+                        layers[key].visible = _wanted(key, True, settings)
             st["ready"] = result.get("ready")
             st["settings"] = settings
             st["particle_filter"] = result.get("particle_filter")
@@ -5394,16 +5603,21 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
         def rescale():
             """Redraw with the current CONC_SCALE"""
             for key, _wanted, _suffix, _cmap, gamma in layer_specs:
-                if layers[key] is not None:
-                    layers[key].gamma = _conc_gamma(gamma)
+                for group in (layers, *(e["layers"] for e in kept)):
+                    if group.get(key) is not None:
+                        group[key].gamma = _conc_gamma(gamma)
+            for entry in kept:
+                if "stats" in entry["st"]:
+                    _set_limits(entry["layers"], entry["st"])
+                entry["shown"].clear()
             if "stats" in st:
                 _set_limits()
                 shown.clear()
                 update_concentration()
 
-        def export(path, progress=None):
-            """Write the maps to path: .nc all computed periods, .csv the shown one. Returns a
-            status text. Safe off the GUI thread."""
+        def export(path, progress=None, full=False):
+            """Write the maps to path: .nc all computed periods, .csv the shown one; full: the .nc on
+            the whole grid, else cut to the cells with particles. Returns a status text. Safe off the GUI thread."""
             if "water" not in st:
                 return "Nothing to export yet: Compute first."
             settings = st.get("settings") or {"mode": args.conc_period, "grid": args.grid, "depth_range": None}
@@ -5443,16 +5657,24 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                 return f"Wrote {n:,} cells of {edges[p]} to {os.path.basename(path)}."
             periods = np.arange(len(edges) - 1) if ready is None else np.nonzero(ready)[0]
             res_km = settings.get("res_km", args.conc_res_km)
-            geo, _ = viewer_io.stack_mesh_geometry(
-                frames.lon, frames.lat, bounds=bounds, edge_crop_cells=args.edge_crop_cells,
-                grid=settings["grid"], res_m=res_km * 1000 if res_km else None,
-                source=settings.get("grid_file") or args.grid_file)
-            if geo["n_quads"] != len(st["keep"]):
+            grid_args = dict(edge_crop_cells=args.edge_crop_cells, grid=settings["grid"],
+                             res_m=res_km * 1000 if res_km else None,
+                             source=settings.get("grid_file") or args.grid_file)
+            geo, _ = viewer_io.stack_mesh_geometry(frames.lon, frames.lat, bounds=st.get("bounds"), **grid_args)
+            keep = st["keep"]
+            if geo["n_quads"] != len(keep):
                 log(f"concentration export: grid rebuilt with {geo['n_quads']} cells, the maps have "
-                    f"{len(st['keep'])}; writing per cell")
-                geo = {"vertices": st["geo_vertices"], "sea_mask": np.ones(len(st["keep"]), dtype=bool)}
+                    f"{len(keep)}; writing per cell")
+                geo = {"vertices": st["geo_vertices"], "sea_mask": np.ones(len(keep), dtype=bool)}
+            elif full:
+                keep = None
+                if st.get("bounds") is not None and settings["grid"] in viewer_io.CROP_GRIDS:
+                    full_geo, _ = viewer_io.stack_mesh_geometry(frames.lon, frames.lat, bounds=None, **grid_args)
+                    stacks = {k: (viewer_io.FullGridStack(v[0], geo, full_geo), *v[1:]) for k, v in stacks.items()}
+                    geo = full_geo
+                attrs["extent"] = "the whole grid"
             shape = viewer_io.export_concentration_netcdf(path, geo, stacks, st["t_edges"],
-                                                          periods, attrs=attrs, progress=progress, keep=st["keep"])
+                                                          periods, attrs=attrs, progress=progress, keep=keep)
             log(f"concentration export: {len(periods)} periods, shape {shape} to {path}")
             note = "" if ready is None else f" (of {len(ready)}: the rest is still being computed)"
             return (f"Wrote {len(periods)} periods{note}, "
@@ -5464,11 +5686,12 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
         update_concentration.export = export
         update_concentration.rescale = rescale
         update_concentration.layers = layers
+        update_concentration.kept = kept
         update_concentration.startup = startup_job
 
         if not getattr(args, "extra_grid", False):
             viewer_io.set_cell_grid(args.grid, res_m=args.conc_res_km * 1000 if args.conc_res_km else None,
-                                    source=args.grid_file, lon=frames.lon, lat=frames.lat)
+                                    source=args.grid_file, lon=frames.lon, lat=frames.lat, bounds=st["bounds"])
 
         def get_time_window(t_index):
             if "period_idx" not in st:
@@ -5620,6 +5843,35 @@ LAND_3D_COLORS = [[0.74, 0.62, 0.38, 1.0], [0.56, 0.40, 0.22, 1.0], [0.34, 0.22,
 
 
 def meshes_3d(args, land_bounds, land):
+    """_meshes_3d, kept in viewer_io.GRID_CACHE_DIR per box, land and coarse land (~11 s to make)"""
+    parts = [[round(float(x), 6) for x in land_bounds], land, LAND_BOUNDS_MARGIN_DEG, coarse_land_deg(args),
+             viewer_io.COASTLINE if land == "gshhg" else None, 1]
+    key = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]
+    # pickled: index is (step, i, j); written and read by alibi only, in the user's own cache folder
+    path = os.path.join(viewer_io.GRID_CACHE_DIR, f"meshes_3d_{key}.pkl")
+    import pickle
+    try:
+        with open(path, "rb") as f:
+            out = pickle.load(f)
+        log(f"3D: meshes from the cache {path}")
+        return out
+    except (OSError, EOFError, pickle.UnpicklingError, AttributeError, ValueError):
+        pass
+    out = _meshes_3d(args, land_bounds, land)
+    if not {"sea", "relief"} <= set(out):  # a part failed (e.g. a download): made again next time
+        return out
+    try:
+        os.makedirs(viewer_io.GRID_CACHE_DIR, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(out, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, path)
+    except (OSError, pickle.PicklingError) as err:
+        log(f"3D: meshes not cached ({err})")
+    return out
+
+
+def _meshes_3d(args, land_bounds, land):
     """the 3D view's meshes in lon/lat (no napari, no projection: safe off the GUI thread, which only adds
     the layers): {"sea": (lon, lat, depth, faces, Norkyst index or None), "sea_grid", "topaz_sea",
     "relief", "sea_around", "relief_around": (lon, lat, values, faces)}, None where not made"""
@@ -5701,7 +5953,7 @@ def meshes_3d(args, land_bounds, land):
 
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
               get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None,
-              on_switched=None, particles_wanted=lambda: True, depth_tint=None, meshes=None):
+              on_switched=None, particles_wanted=lambda: True, depth_tint=None, meshes=None, hidden_vectors=None):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
     exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
@@ -5915,7 +6167,9 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             layer.refresh()
 
     shown_3d = [False]
-    hidden_vectors = []  # and the 2D arrows: napari fails to draw a Vectors layer in 3D, on every repaint
+    # and the 2D arrows: napari fails to draw a Vectors layer in 3D, on every repaint (given: those hidden
+    # while this view was being built)
+    hidden_vectors = [] if hidden_vectors is None else hidden_vectors
 
     def _vectors_added(event):
         layer = event.value
@@ -5964,14 +6218,27 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             return  # switched again meanwhile; that switch's own call does it
         try:
             log(f"3D: switching to {'3D' if on else '2D'}")
+            t_switch = time.time()
             # added once and then only hidden in 2D: removing them crashed napari (segmentation fault)
-            for layer in layers:
-                layer.visible = on and (layer not in (points3d, through3d) or particles_wanted())
-                if on and layer not in viewer.layers:
-                    viewer.add_layer(layer)
-                    if layer in (points3d, through3d):
-                        fixed_pixel_size(layer)
+            # each layer added changes the dims' range, and napari then re-slices every layer there (the
+            # seafloor's millions of faces again each time: 14 s for the six): blocked while adding, then once
+            from contextlib import ExitStack
+            update_layers = getattr(viewer, "_update_layers", None)
+            with ExitStack() as stack:
+                for name in ("current_step", "point"):
+                    emitter = getattr(viewer.dims.events, name, None)
+                    if emitter is not None and update_layers is not None:
+                        stack.enter_context(emitter.blocker(update_layers))
+                for layer in layers:
+                    layer.visible = on and (layer not in (points3d, through3d) or particles_wanted())
+                    if on and layer not in viewer.layers:
+                        viewer.add_layer(layer)
+                        if layer in (points3d, through3d):
+                            fixed_pixel_size(layer)
+            if update_layers is not None:
+                update_layers()
             points_layer.visible = not on
+            log(f"3D: switch, layers added and shown in {time.time() - t_switch:.1f} s")
             # the active layer is the shown particles: napari reads the active layer's value under the
             # mouse, and the hidden one's sizes are not kept up (an error at each mouse move)
             if on and viewer.layers.selection.active is points_layer:
@@ -5981,6 +6248,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             if on:
                 _terrain_first()
                 _points_on_top()
+                log(f"3D: switch, layers ordered at {time.time() - t_switch:.1f} s")
             # concentration maps stay as in 2D, in the surface plane (the particles 3D are drawn over them)
             if on:
                 late = [layer for layer in viewer.layers if layer.visible
@@ -6010,6 +6278,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                     layer.shading = "smooth"  # lit as the relief, or it shows lighter next to its flat parts
                 elif not on and layer.name in land_colormaps:
                     layer.colormap, layer.shading = land_colormaps.pop(layer.name)
+            log(f"3D: switch, land recoloured at {time.time() - t_switch:.1f} s")
             cam.mouse_pan = not on  # 3D: dragging is the turntable above
             _restore_view()
             QTimer.singleShot(100, _restore_view)  # again after the first draw, which can move it
@@ -6412,13 +6681,10 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     width_box = _StepBox(width_km, step=0.1, fast=1.0, lo=0.1, hi=50.0, decimals=1, suffix=" km",
                          tooltip="Width of the band around the transect (a new one: 5 % of its length)",
                          on_change=lambda v: _on_width(v))
-    filtered_btn = QPushButton("filtered particles")
-    filtered_btn.setCheckable(True)
-    filtered_btn.setChecked(True)
-    filtered_btn.setToolTip("Only the particles that pass the filters (Filter panel: variables, areas), "
-                            "as on the map, or all of them; the others then light gray")
-    filtered_btn.toggled.connect(lambda on: (filtered_btn.setText("filtered particles" if on else "all particles"),
-                                             update()))
+    filtered_btn = ParticlesChoice(only=True, tip="Only the particles that pass the filters (Filter panel: "
+                                                  "variables, areas), as on the map, or all of them; the others "
+                                                  "then light gray")
+    filtered_btn.toggled.connect(lambda on: update())
     cell_boxes = {
         "along": _StepBox(cells["along"], step=1, fast=5, lo=2, hi=500,
                           tooltip="Concentration cells along the transect", on_change=lambda v: _on_cells("along", v)),
@@ -6580,11 +6846,12 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         all_rows = np.arange(frames.lon.shape[0])
         rows = all_rows[row_mask] if filtered and row_mask is not None else all_rows
         mass = np.zeros((len(z_edges) - 1, len(x_edges) - 1))
-        for t in t_list:
+
+        def band_mass(t):
             rows_t = _rows_at(t, rows) if filtered else rows
             idx, along = _in_band(rows_t, t)
             if not len(idx):
-                continue
+                return None
             r = rows_t[idx]
             # the output time from the file when the run is too large to load all (each ~4 bytes per
             # particle and output time)
@@ -6594,9 +6861,24 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             if len(is_sediment):
                 sp = np.clip(np.nan_to_num(frames.values_at("specie", t, r, wait=False)), 0, len(is_sediment) - 1).astype(int)
                 water = ~is_sediment[sp]
-            h, _, _ = np.histogram2d(np.clip(depth[water], 0, z_edges[-1] - 1e-3), along[water],
-                                     bins=(z_edges, x_edges), weights=w[water])
-            mass += h
+            return np.histogram2d(np.clip(depth[water], 0, z_edges[-1] - 1e-3), along[water],
+                                  bins=(z_edges, x_edges), weights=w[water])[0]
+
+        # a period mean on CORES threads (a week of 2-hourly output: 2.3 -> 0.4 s) when the values are in
+        # memory; read from the file (a large run) one output time after the other
+        in_memory = all(v in frames.extra for v in ("mass", "z", "specie")[:3 if len(is_sediment) else 2])
+        if filtered:
+            for var, _items, _text in var_filter or []:
+                in_memory &= frames.ensure_loaded(var)
+        if in_memory and len(t_list) > 1:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(viewer_io.CORES) as pool:
+                parts = list(pool.map(band_mass, t_list))
+        else:
+            parts = map(band_mass, t_list)
+        for h in parts:
+            if h is not None:
+                mass += h
         mass /= max(len(t_list), 1)
         # water volume of each cell: band width x cell length x the part of the layer above the seafloor
         water_thick = np.clip(floor[None, :] - z_edges[:-1, None], 0.0, np.diff(z_edges)[:, None])
@@ -6630,6 +6912,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         throttle_timer.stop()
         throttle["last"] = time.monotonic()
         t_index = get_current_t_index() if t_index is None else t_index
+        filtered_btn.set_active(_filters_active(), quiet=True)
         geom = state["geom"]
         figure.clear()
         ax = figure.add_subplot()
@@ -6658,7 +6941,6 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
                 title.append(f"no water concentration ({label})")
         n_shown = 0
         active = _filters_active()
-        filtered_btn.setEnabled(active)
         rows = np.asarray(get_current_rows())
         if show in ("particles", "both") and active and not filtered_btn.isChecked():
             # all particles: the ones the filters leave out light gray, under the filtered ones
@@ -7011,14 +7293,14 @@ def main():
                 viewer_io._run_with_timeout(lambda: xr.open_dataset(source, decode_times=False).close(), 20)
                 args.grid, args.grid_file = "model", source
             except Exception as e:
-                log(f"Model grid {source} could not be opened ({e!r}); using --grid auto", show=True)
+                log(f"Model grid {source} could not be opened ({e!r}); using --grid equal-area", show=True)
         log(f"No --grid given: {args.grid}")
     if args.grid == "model":
         import model_grid
         args.grid_file = args.grid_file or model_grid.model_grid_source(ds)
         if args.grid_file is None:
             raise SystemExit("--grid model: the output records no model file or URL (readers: "
-                             f"{ds.attrs.get('readers')}); give it with --grid-file, or use --grid auto")
+                             f"{ds.attrs.get('readers')}); give it with --grid-file, or use --grid equal-area")
         log(f"Model grid source: {args.grid_file}")
     # row_mask, NOT ds.isel(trajectory=...): see bbox_particle_mask's own
     # docstring -- physically subsetting ds's trajectory axis here used
@@ -7110,6 +7392,7 @@ def main():
         lat_c = 0.5 * (float(np.nanmin(lat_v)) + float(np.nanmax(lat_v)))
         projection = Projection(f"+proj=laea +lat_0={lat_c:.1f} +lon_0={lon_c:.1f} +datum=WGS84 +units=m +no_defs")
         log(f"Display projection: auto, equal-area centred on {lat_c:.1f}N {lon_c:.1f}E (scale={projection.scale})")
+    log("Projecting the particle positions...", show=True)
     log(f"Pre-transforming particle positions for display (projection={projection.name})...")
     # kept when they take at most a quarter of the free memory, else converted when shown (~4 ms per
     # 35000 particles); frames.disp_extent: (row min, row max, col min, col max) over the whole run
@@ -7121,9 +7404,7 @@ def main():
         lon_v, lat_v = frames.lon.values, frames.lat.values
         if keep_disp:
             row_v, col_v = np.empty_like(lon_v), np.empty_like(lon_v)
-            for i in range(0, len(lon_v), 20_000_000):
-                row_v[i:i + 20_000_000], col_v[i:i + 20_000_000] = to_display_xy(
-                    lon_v[i:i + 20_000_000], lat_v[i:i + 20_000_000], projection)
+            to_display_xy_into(lon_v, lat_v, projection, row_v, col_v)
             frames.row_disp, frames.col_disp = frames.lon.like(row_v), frames.lon.like(col_v)
         else:
             frames.row_disp, frames.col_disp = _DisplayCoord.pair(frames, projection)
@@ -7132,15 +7413,6 @@ def main():
         frames.disp_extent = _display_extent(np.asarray(row_v)[None], np.asarray(col_v)[None], 1)
         if not keep_disp:
             log(f"Map positions converted when shown, not kept ({8 * frames.n_slots / 1e9:.1f} GB saved)")
-    elif keep_disp:
-        # in blocks of particles into float32 (a few mm off): all at once, pyproj's float64 copies
-        # took ~40 bytes per particle and time step, and a large run was killed for memory
-        frames.row_disp = np.empty(frames.lon.shape, dtype=np.float32)
-        frames.col_disp = np.empty(frames.lon.shape, dtype=np.float32)
-        for i in range(0, frames.lon.shape[0], block):
-            frames.row_disp[i:i + block], frames.col_disp[i:i + block] = to_display_xy(
-                frames.lon[i:i + block], frames.lat[i:i + block], projection)
-        frames.disp_extent = _display_extent(frames.row_disp, frames.col_disp, block)
     else:
         frames.row_disp, frames.col_disp = _DisplayCoord.pair(frames, projection)
         # the extent from a sample of the output times, the last one included (the widest spread)
@@ -7148,7 +7420,22 @@ def main():
         sample = np.unique(np.r_[np.arange(0, n_time, max(1, frames.lon.size // 5_000_000)), n_time - 1])
         frames.disp_extent = _display_extent(*to_display_xy(frames.lon[:, sample], frames.lat[:, sample],
                                                             projection), block)
-        log(f"Map positions converted when shown, not kept ({8 * frames.lon.size / 1e9:.1f} GB saved)")
+        if keep_disp:
+            # all of them in the background (~6 s for 330 M positions), meanwhile converted when shown;
+            # in blocks of particles into float32 (a few mm off): all at once, pyproj's float64 copies
+            # took ~40 bytes per particle and time step, and a large run was killed for memory
+            def _project_all():
+                started = time.time()
+                row = np.empty(frames.lon.shape, dtype=np.float32)
+                col = np.empty(frames.lon.shape, dtype=np.float32)
+                to_display_xy_into(frames.lon, frames.lat, projection, row, col)
+                frames.row_disp, frames.col_disp = row, col
+                frames.disp_extent = _display_extent(row, col, block)
+                log(f"Map positions projected in the background in {time.time() - started:.1f} s")
+
+            threading.Thread(target=_project_all, daemon=True).start()
+        else:
+            log(f"Map positions converted when shown, not kept ({8 * frames.lon.size / 1e9:.1f} GB saved)")
     time_labels = [str(t)[:16] for t in ds["time"].values]
 
     # Warm rank_particles_for_cell's lifetime-bbox cache (see its own
@@ -7176,9 +7463,7 @@ def main():
     # separate ds["lon"].values/ds["lat"].values call -- that used to be
     # a second full load of the exact same ~1.6GB arrays (confirmed cost:
     # ~24s on a real 180k-particle run).
-    _lon_f, _lat_f = viewer_io.finite_positions(frames.lon, frames.lat)
-    land_bounds = (float(np.min(_lat_f)), float(np.max(_lat_f)), float(np.min(_lon_f)), float(np.max(_lon_f)))
-    del _lon_f, _lat_f
+    land_bounds = viewer_io.finite_extent(frames.lat, frames.lon)
     # the run's own land when OpenDrift's auto landmask (global_landmask: roaring_landmask GSHHG) gave it
     auto_landmask = "global_landmask" in str(ds.attrs.get("reader_land_binary_mask", ds.attrs.get("readers", "")))
     if args.land != "auto":
@@ -7209,6 +7494,7 @@ def main():
             return viewer_io.build_model_land_mesh(grid_file, land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG)
         return viewer_io.build_gshhg_land_mesh(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG)
 
+    log(f"Building land ({land})...", show=True)
     vertices, faces, values = build_land(land, args.grid_file)
     log(f"Land backdrop ({land}) built: {len(vertices)} vertices, {len(faces)} faces (bounds={land_bounds})")
 
@@ -7335,6 +7621,7 @@ def main():
     try:
         if land != "norkyst":
             raise RuntimeError(f"land backdrop is {land}")
+        log("Building land (TOPAZ5 beyond Norkyst)...", show=True)
         topaz_vertices, topaz_faces, topaz_values = clip_land(viewer_io.build_topaz_land_mesh(
             land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG), land_bounds, LAND_BOUNDS_MARGIN_DEG)
         topaz_mesh_vertices = np.column_stack(
@@ -7370,6 +7657,7 @@ def main():
         saved = viewer_io.COASTLINE
         try:
             viewer_io.COASTLINE = coastline or saved
+            log(f"Building {name}...", show=True)
             land_v, land_f, land_vals = build_land("gshhg" if coastline else kind, args.grid_file)
             detail = land_detail_m(land_v, land_f)
         except Exception as err:
@@ -7384,6 +7672,7 @@ def main():
                 metadata={"land_detail_m": detail})
             log(f"{name} built (hidden): {len(land_v)} vertices, {len(land_f)} faces, detail ~{detail:.0f} m")
     sort_land_layers(viewer)
+    log("Building the layers and panels...", show=True)
 
     # the coarse land's hole follows the detailed land shown (e.g. none where TOPAZ5's is hidden)
     coarse_kinds = [{"norkyst": ("norkyst", "topaz5"), "topaz5": ("topaz5",), "model": ("model",)}.get(land)]
@@ -8340,25 +8629,59 @@ def main():
             result["land"] = (_grid_land_names(kind), meshes)
             return result
 
-        conc_colormap = [CONC_COLORMAP]  # the panel's colormap for every concentration layer; None: their own
-        own_colormaps = {}  # id(layer): its own colormap, while another is chosen
+        # one colormap per kind of map (water, sediment, total), the same on all its layers (every grid,
+        # the kept ones, the filtered set): a name, a napari Colormap (picked in the layer controls), or
+        # None for the kind's own
+        conc_cmaps = {"water": CONC_COLORMAP, "sediment": CONC_COLORMAP, "total": CONC_COLORMAP}
+        own_cmaps = {"water": WATER_COLORMAP, "sediment": SEDIMENT_COLORMAP, "total": TOTAL_MASS_COLORMAP}
+        cmap_watched = set()  # id() of layers whose colormap changes are followed
+        cmap_syncing = [False]
 
-        def _set_conc_colormap(name):
-            conc_colormap[0] = name
-            _recolor_conc()
-
-        def _recolor_conc():
+        def _conc_layers():
+            """(kind, layer) of every concentration layer there is"""
             for upd in (update_concentration, *extra_conc_updates):
-                for layer in getattr(upd, "layers", {}).values():
-                    if layer is None:
-                        continue
-                    if conc_colormap[0] is None:
-                        if id(layer) in own_colormaps:
-                            layer.colormap = own_colormaps.pop(id(layer))
-                    else:
-                        own_colormaps.setdefault(id(layer), layer.colormap)
-                        layer.colormap = NapariColormap(
-                            mpl_colormaps[conc_colormap[0]](np.linspace(0.0, 1.0, 256)), name=conc_colormap[0])
+                groups = [getattr(upd, "layers", {})] + [e["layers"] for e in getattr(upd, "kept", [])]
+                for group in groups:
+                    for key, layer in group.items():
+                        if layer is not None and layer in viewer.layers:
+                            yield key.split("_")[0], layer
+
+        def _napari_cmap(cmap):
+            if isinstance(cmap, str) and cmap in mpl_colormaps:
+                return NapariColormap(mpl_colormaps[cmap](np.linspace(0.0, 1.0, 256)), name=cmap)
+            return cmap
+
+        def _set_conc_colormap(kinds, name):
+            for kind in kinds:
+                conc_cmaps[kind] = name
+            _recolor_conc(kinds)
+
+        def _recolor_conc(kinds=None):
+            """every concentration layer of kinds (all: None) in its kind's colormap; also follows
+            colormaps picked in the layer controls"""
+            cmap_syncing[0] = True
+            try:
+                for kind, layer in _conc_layers():
+                    if id(layer) not in cmap_watched:
+                        cmap_watched.add(id(layer))
+                        layer.events.colormap.connect(lambda event=None, layer=layer, kind=kind:
+                                                      _picked_in_layer(kind, layer))
+                    if kinds is None or kind in kinds:
+                        cmap = conc_cmaps[kind]
+                        layer.colormap = _napari_cmap(own_cmaps[kind] if cmap is None else cmap)
+            finally:
+                cmap_syncing[0] = False
+
+        def _picked_in_layer(kind, layer):
+            """a colormap picked in the layer controls: the same on every layer of its kind, and in the panel"""
+            if cmap_syncing[0]:
+                return
+            conc_cmaps[kind] = layer.colormap
+            _recolor_conc([kind])
+            try:
+                conc_panel.show_colormap(kind, layer.colormap.name)
+            except NameError:  # before the panel is made
+                pass
 
         def _apply_concentration(result, settings, t_index):
             target = _conc_target(settings)
@@ -8385,8 +8708,10 @@ def main():
                 for layer in hidden:
                     if layer is not None and layer not in target.layers.values():
                         layer.visible = False
-                for layer in target.layers.values():
-                    if layer is not None:
+                maps = (getattr(target, "shown_settings", lambda: None)() or {}).get("maps")
+                for key, layer in target.layers.items():
+                    if layer is not None and (maps is None or key not in ("water", "sediment", "total")
+                                              or key in maps):
                         layer.visible = True
 
         def _on_only_filtered(on):
@@ -8446,11 +8771,14 @@ def main():
             groups = dict(_colorbar_groups)
             for role, key, units in (("Water", "water", WATER_CONCENTRATION_UNITS),
                                      ("Sediment", "sediment", SEDIMENT_CONCENTRATION_UNITS)):
-                layer = target.layers.get(key)
-                if layer is not None:  # the panel's layer, labelled with its current grid
-                    grid = (getattr(target, "shown_settings", lambda: None)() or {}).get("grid", args.grid)
-                    groups[role] = [(grid, layer, units)] + [
-                        e for e in groups.get(role, []) if e[1] is not layer]
+                # the panel's layer, labelled with its current grid, and those of the grids kept before
+                grid = (getattr(target, "shown_settings", lambda: None)() or {}).get("grid", args.grid)
+                entries = [(grid, target.layers.get(key), units)] + [
+                    (e["grid"][0], e["layers"].get(key), units) for e in getattr(target, "kept", [])]
+                entries = [e for e in entries if e[1] is not None]
+                if entries:
+                    groups[role] = entries + [e for e in groups.get(role, [])
+                                              if all(e[1] is not x[1] for x in entries)]
             _ensure_colorbar(groups)
 
         surface_band = args.surface_only and args.zlevels
@@ -8471,8 +8799,8 @@ def main():
                 grid=args.grid, res_km=args.conc_res_km,
                 land=("grid" if args.land in ("auto", GRID_LAND.get(args.grid))
                       else args.land if args.land in GRID_LAND else args.coastline))
-        else:  # none: the panel starts from daily means of the whole water column on a 10 km auto grid
-            panel_start = dict(mode="daily", depth_range=(0.0, None), grid="auto",
+        else:  # none: the panel starts from daily means of the top 20 m on a 10 km auto grid
+            panel_start = dict(mode="daily", depth_range=(0.0, 20.0), grid="auto",
                                res_km=args.conc_res_km or 10.0, land=args.coastline)
         conc_panel = ConcentrationSettingsWidget(
             _compute_concentration, _apply_concentration, get_current_t_index,
@@ -8483,6 +8811,10 @@ def main():
             on_colormap=_set_conc_colormap,
         )
         conc_panel.only_filtered.toggled.connect(_on_only_filtered)
+        filter_watch = QTimer(conc_panel)  # "only filtered" clickable while a filter is set
+        filter_watch.timeout.connect(lambda: conc_panel.only_filtered.set_active(
+            frames.row_mask is not None or bool(set_color_by.get_filter())))
+        filter_watch.start(500)
         conc_panel.on_busy = lambda on: view_control.busy("Concentration", on)
         conc_dock = add_dock(conc_panel, name="Concentration", area="left", visible=False)
         conc_hidden = []  # the concentration layers the button hid, shown again with it
@@ -8502,7 +8834,8 @@ def main():
         view_control.bind("Concentration", _conc_button, conc_dock.isVisible, conc_dock.visibilityChanged.connect)
         if update_concentration.startup is not None:
             # the --conc-period/--grid/--zlevels concentration asked for on the command line
-            startup_settings = dict(conc_panel.settings(), depth_range=None, **update_concentration.startup)
+            startup_settings = dict(conc_panel.settings(), depth_range=None, **update_concentration.startup,
+                                    species_mask=np.ones(len(conc_panel.species), dtype=bool), maps=None)
             QTimer.singleShot(0, lambda: conc_panel._start(startup_settings))
     # Hidden until a concentration cell is actually shift-clicked (same
     # reasoning/pattern as inspector_dock above).
@@ -8737,6 +9070,32 @@ def main():
     _neighbor_poll_timer.start(100)
 
     view_3d = [None]  # the 3D view's update(t_index), with .set_paths and .points3d, once built
+    early_hidden = []  # 2D Vectors layers (trajectories, arrows) hidden in 3D before the 3D view is built
+
+    def _vectors_off_until_built(event=None):
+        """_setup_3d's own switch hook, until it is there: napari fails to draw a Vectors layer in 3D
+        ("Last dimension should be 3 not 4", then a crash), and the first 3D view is built in the background"""
+        if view_3d[0] is not None:
+            return
+        if viewer.dims.ndisplay == 3:
+            for layer in viewer.layers:
+                if layer.visible and isinstance(layer, napari.layers.Vectors):
+                    layer.visible = False
+                    early_hidden.append(layer)
+        else:
+            for layer in early_hidden:
+                if layer in viewer.layers:
+                    layer.visible = True
+            early_hidden.clear()
+    viewer.dims.events.ndisplay.connect(_vectors_off_until_built, position="first")
+
+    def _vector_added_until_built(event):
+        layer = event.value
+        if (view_3d[0] is None and viewer.dims.ndisplay == 3 and isinstance(layer, napari.layers.Vectors)
+                and layer.visible):
+            layer.visible = False
+            early_hidden.append(layer)
+    viewer.layers.events.inserted.connect(_vector_added_until_built)
     # particles (3D) and trajectories (3D and map) towards deep blue with depth; the 3D panel's checkbox
     depth_tint = {"on": True, "depth": None, "changed": lambda: _tint_map_paths()}
 
@@ -8746,7 +9105,7 @@ def main():
                                redraw=lambda: update_frame(get_current_t_index()), land=land, view=view,
                                on_switched=_switched_3d,
                                particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
-                               depth_tint=depth_tint, meshes=meshes)
+                               depth_tint=depth_tint, meshes=meshes, hidden_vectors=early_hidden)
         update_frame.after.append(view_3d[0])
         QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
         # only in 3D: on the way back to the map they are hidden while the map's are still hidden too
@@ -9370,6 +9729,7 @@ def main():
     # napari's console (>_ button): the loaded data, besides `viewer`
     viewer.update_console({"ds": ds, "args": args, "selected_rows": get_selected_rows,
                            "current_rows": get_current_rows})
+    log("Opening the window...", show=True)
     log(f"{ds.sizes['trajectory']} particles, {frames.n_time} timesteps. Entering napari.run()...")
     # After the event loop has started: napari restores its saved window geometry on show, and
     # some window managers ignore a maximize before the window is mapped.
