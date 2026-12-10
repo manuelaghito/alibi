@@ -367,7 +367,10 @@ def _file_layout(ds: xr.Dataset, names) -> tuple | None:
         return None
     try:
         import netCDF4
-        with netCDF4.Dataset(path) as nc:
+        # xarray's own lock: HDF5 is not thread-safe, and another thread may be reading the file through
+        # xarray meanwhile (an unlocked open there crashed the viewer, a segmentation fault)
+        from xarray.backends.netCDF4_ import NETCDF4_PYTHON_LOCK
+        with NETCDF4_PYTHON_LOCK, netCDF4.Dataset(path) as nc:
             same = (nc.dimensions["trajectory"].size == full.sizes["trajectory"]
                     and nc.dimensions["time"].size == full.sizes["time"]
                     and all(n in nc.variables and nc[n].dimensions == ("trajectory", "time") for n in names))
@@ -2388,9 +2391,33 @@ def _etopo_heights(lat0, lat1, lon0, lon1, stride):
     return lat[keep_i], lon[keep_j], values[keep_i][:, keep_j]
 
 
-def seafloor_depth_at(lon, lat) -> np.ndarray:
+def seafloor_beyond_norkyst(ds) -> str:
+    """Where the run's seafloor depth came from beyond Norkyst, per the reader OpenDrift recorded for it
+    (reader_sea_floor_depth_below_sea_level): 'topaz5', else 'etopo1' (not a model's: the real seafloor)"""
+    s = str(ds.attrs.get("reader_sea_floor_depth_below_sea_level", "")).lower()
+    return "topaz5" if "topaz5" in s or ("nersc-hycom" in s and "6.25 km" in s) else "etopo1"
+
+
+_TOPAZ_DEPTH_CACHE = [None]
+
+
+def _topaz5_seafloor_at(lon, lat) -> np.ndarray:
+    """TOPAZ5's model_depth at points, linear on its grid as OpenDrift reads it (0 on its land, NaN off it)"""
+    from scipy.interpolate import RegularGridInterpolator
+    if _TOPAZ_DEPTH_CACHE[0] is None:
+        with xr.open_dataset(topaz5_grid_path()) as d:  # x, y in 100 km on TOPAZ5_PROJ4
+            _TOPAZ_DEPTH_CACHE[0] = RegularGridInterpolator(
+                (d["y"].values * 1e5, d["x"].values * 1e5),
+                np.nan_to_num(d["model_depth"].values.astype(np.float64)), bounds_error=False)
+    import pyproj
+    x, y = pyproj.Proj(TOPAZ5_PROJ4)(lon, lat)
+    return _TOPAZ_DEPTH_CACHE[0](np.column_stack([y, x]))
+
+
+def seafloor_depth_at(lon, lat, beyond: str = "etopo1") -> np.ndarray:
     """Seafloor depth (m, positive down, 0 on land) at points: Norkyst's (nearest rho point) where they are
-    inside its grid, else ETOPO1; NaN where neither is available"""
+    inside its grid, else beyond's (seafloor_beyond_norkyst: TOPAZ5's or ETOPO1), ETOPO1 also off TOPAZ5's
+    grid; NaN where none is available"""
     from scipy.interpolate import RegularGridInterpolator
     from scipy.spatial import cKDTree
     lon, lat = np.asarray(lon, dtype=float), np.asarray(lat, dtype=float)
@@ -2408,6 +2435,12 @@ def seafloor_depth_at(lon, lat) -> np.ndarray:
     except (Exception, SystemExit) as err:  # SystemExit: off the Norkyst grid
         print(f"seafloor: no Norkyst depth ({err})", flush=True)
     todo = np.isnan(depth)
+    if todo.any() and beyond == "topaz5":
+        try:
+            depth[todo] = _topaz5_seafloor_at(lon[todo], lat[todo])
+        except Exception as err:
+            print(f"seafloor: no TOPAZ5 depth ({err})", flush=True)
+        todo = np.isnan(depth)
     if todo.any():
         try:
             e_lat, e_lon, height = _etopo_heights(bounds[0] - 0.05, bounds[1] + 0.05, bounds[2] - 0.05,

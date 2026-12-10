@@ -2557,7 +2557,7 @@ class ViewControl(QWidget):
                                   tooltip="At most this many trajectories (a random sample of the filtered "
                                           "particles when there are more)",
                                   on_change=lambda _v: self.max_changed and self.max_changed(),
-                                  width_text="0000", button_width=20, label="max")
+                                  width_text="0000", button_width=20, label="max", compact=True)
         grid.addWidget(self.max_paths, len(self.ROWS), self.ROWS[-1].index("Trajectories"))
         # and under Particles: at most this many drawn while playing (--max-particles-playing)
         self.max_particles_changed = None  # called with the new maximum
@@ -2565,7 +2565,7 @@ class ViewControl(QWidget):
                                       tooltip="At most this many particles drawn while playing (a random "
                                               "sample; all of them when paused)",
                                       on_change=lambda v: self.max_particles_changed and self.max_particles_changed(v),
-                                      width_text="0000", button_width=20, label="max")
+                                      width_text="0000", button_width=20, label="▶ max", compact=True)
         grid.addWidget(self.max_particles, len(self.ROWS), self.ROWS[-1].index("Particles"))
         # columns of equal width
         width = max([self.max_paths.minimumSizeHint().width(), self.max_particles.minimumSizeHint().width()]
@@ -4388,6 +4388,9 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
     set_color_by.set_filter = set_filter_by
     set_color_by.get_filter = lambda: state["filter"]
     set_color_by.value_range = lambda var: (frames.ensure_loaded(var), _color_by_range(var))[1]
+    # Color by's colours of any particles at t_index, whether the map draws them or not; None without it
+    set_color_by.colors_at = lambda rows, t_index: None if state["color_by"] is None else _base_colors(
+        rows, {state["color_by"]: frames.values_at(state["color_by"], t_index, rows, wait=False)}, None, None)
     set_selected.path_rows = lambda: state["path_rows"]  # the particle of each selected path, in order
 
     update_frame.after = []  # each called with t_index after each redraw (3D view, transect)
@@ -6423,10 +6426,10 @@ class _StepBox(QWidget):
     A plain text field, not a spin box: napari's style sheet left a spin box without arrows no room for text."""
 
     def __init__(self, value, *, step, fast, lo, hi, decimals=0, suffix="", tooltip="", on_change,
-                 width_text=None, button_width=26, label=None):
+                 width_text=None, button_width=26, label=None, compact=False):
         super().__init__()
         self.step, self.fast, self.lo, self.hi, self._last = step, fast, lo, hi, 0.0
-        self.decimals, self.suffix = decimals, suffix
+        self.decimals, self.suffix, self.compact = decimals, suffix, compact  # compact: 10k, 2M
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(2)
@@ -6453,11 +6456,17 @@ class _StepBox(QWidget):
         self.set_value(value)
 
     def _text(self, value):
+        if self.compact and value >= 1e6:
+            return f"{value / 1e6:.3g}M{self.suffix}"
+        if self.compact and value >= 1e4:
+            return f"{value / 1e3:.3g}k{self.suffix}"
         return f"{value:.{self.decimals}f}{self.suffix}"
 
     def _parse(self):
+        text = self.field.text().replace(self.suffix.strip(), "").replace(",", ".").strip()
+        scale = {"k": 1e3, "m": 1e6}.get(text[-1:].lower(), 1.0) if self.compact else 1.0
         try:
-            return float(self.field.text().replace(self.suffix.strip(), "").replace(",", ".").strip())
+            return float(text[:-1] if scale != 1.0 else text) * scale
         except ValueError:
             return self.value  # not a number: back to the value before
 
@@ -6634,7 +6643,8 @@ def _setup_mass(frames, add_dock, input_path, cache_params, name_species, units,
 
 
 def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, get_current_t_index,
-                    add_dock, time_labels, name_species, conc_period, get_filters, width_km=2.0, compound=""):
+                    add_dock, time_labels, name_species, conc_period, get_filters, width_km=2.0, compound="",
+                    seafloor_beyond="etopo1", colors_at=None):
     """Transect panel: a line drawn on the map (a napari path; its points can be dragged) and, within a band
     around it, the particles at their distance along the line and their depth, and their water concentration
     (weight per m3 of water, this frame or the mean over the viewer's period), over the seafloor.
@@ -6646,7 +6656,8 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     band_layer = list_when_used(viewer, napari.layers.Shapes(
         name="transect band", edge_color=[0.0, 1.0, 1.0, 0.0], face_color=[0.0, 1.0, 1.0, 0.3],
         blending="translucent_no_depth"), below="transect")
-    state = {"geom": None, "width": width_km * 1000.0, "layer_before": None, "conc_cache": None, "new": False}
+    state = {"geom": None, "width": width_km * 1000.0, "layer_before": None, "conc_cache": None, "sel": None,
+             "widths": []}  # sel: the transect shown (index in line_layer.data); widths: each one's band (m)
     is_sediment = np.array([str(n).lower().startswith("sed") for n in name_species])
     cells = {"along": 20, "depth": 20}  # concentration cells along the transect and from surface to seafloor
     # this frame, or the mean over the period (of --conc-period first) that the frame is in
@@ -6657,14 +6668,19 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     layout = QVBoxLayout(panel)
     buttons = QHBoxLayout()
     draw_btn = QPushButton("Draw transect")
-    draw_btn.setToolTip("Click the transect's points on the map, double-click the last one. Drag its points "
-                        "afterwards with the layer's vertex tool. From the 3D view it switches to the map first")
+    draw_btn.setToolTip("Click the transect's points on the map, double-click the last one. Then drag the line to "
+                        "move it, an end to turn and stretch it around the other end, the band's edge to change "
+                        "its width, its points with the layer's vertex tool. Several can be drawn: a click on one shows it "
+                        "here, Ctrl+C / Ctrl+V on the map copy and paste it, Delete removes it (also with a right "
+                        "click on it). "
+                        "From the 3D view it switches to the map first")
     clear_btn = QPushButton("Clear")
+    clear_btn.setToolTip("Remove the transect shown (the selected one, cyan on the map)")
     buttons.addWidget(draw_btn)
     buttons.addWidget(clear_btn)
     save_btn, load_btn = QPushButton("Save"), QPushButton("Load")
-    save_btn.setToolTip("Save the transect (line, band width, cells) as GeoJSON")
-    load_btn.setToolTip("Load a transect saved with Save (or any GeoJSON line)")
+    save_btn.setToolTip("Save the transect shown (line, band width, cells) as GeoJSON")
+    load_btn.setToolTip("Load a transect saved with Save (or any GeoJSON line), added to the others")
     buttons.addWidget(save_btn)
     buttons.addWidget(load_btn)
     buttons.addStretch()
@@ -6712,9 +6728,9 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
 
     def _geometry():
         """the transect in metres (azimuthal equidistant around it): vertices, cumulative distance, transformer"""
-        if not len(line_layer.data):
+        if state["sel"] is None or state["sel"] >= len(line_layer.data):
             return None
-        v = np.asarray(line_layer.data[-1])[:, -2:]
+        v = np.asarray(line_layer.data[state["sel"]])[:, -2:]
         lon, lat = from_display_xy(v[:, 0], v[:, 1], projection)
         crs = pyproj.CRS(proj="aeqd", lat_0=float(np.mean(lat)), lon_0=float(np.mean(lon)), datum="WGS84")
         to_m = pyproj.Transformer.from_crs("EPSG:4326", crs, always_xy=True)
@@ -6727,22 +6743,28 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         s = np.linspace(0.0, cum[-1], 400)
         sx, sy = np.interp(s, cum, xy[:, 0]), np.interp(s, cum, xy[:, 1])
         s_lon, s_lat = to_m.transform(sx, sy, direction="INVERSE")
-        return {"xy": xy, "cum": cum, "to_m": to_m, "s": s, "seafloor": viewer_io.seafloor_depth_at(s_lon, s_lat)}
+        return {"xy": xy, "cum": cum, "to_m": to_m, "s": s, "seafloor": viewer_io.seafloor_depth_at(s_lon, s_lat, seafloor_beyond)}
 
     def _along(geom, px, py):
         """distance along the transect and from it (m) of points; NaN beyond its two ends"""
         xy, cum = geom["xy"], geom["cum"]
         along = np.full(len(px), np.nan)
         across = np.full(len(px), np.inf)
+        past = np.full(len(px), np.inf)
         last = len(xy) - 2
         for k in range(len(xy) - 1):
             a, d = xy[k], xy[k + 1] - xy[k]
+            length = np.sqrt(d @ d)
             t = ((px - a[0]) * d[0] + (py - a[1]) * d[1]) / (d @ d)
             tc = np.clip(t, 0.0, 1.0)  # beyond an inner end: the distance to the bend (the band's round corner)
             dist = np.hypot(px - a[0] - tc * d[0], py - a[1] - tc * d[1])
-            better = (dist < across) & (t >= 0 if k == 0 else True) & (t <= 1 if k == last else True)
-            across[better] = dist[better]
-            along[better] = cum[k] + tc[better] * np.sqrt(d @ d)
+            over = np.abs(t - tc) * length
+            # in the corner outside a bend (as close to both segments) the segment it is less far past, at its
+            # own distance past the bend: not all at the bend's distance along (a column in the plot)
+            better = (((dist < across - 1e-3) | ((dist <= across + 1e-3) & (over < past)))
+                      & (t >= 0 if k == 0 else True) & (t <= 1 if k == last else True))
+            across[better], past[better] = dist[better], over[better]
+            along[better] = cum[k] + t[better] * length
         return along, across
 
     def _draw_band():
@@ -6941,7 +6963,11 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
                 title.append(f"no water concentration ({label})")
         n_shown = 0
         active = _filters_active()
-        rows = np.asarray(get_current_rows())
+        # every particle the filters let through, not only the map's (thinned while playing: at most its
+        # max particles, all over the domain or in the view)
+        row_mask, _ = get_filters()
+        rows = np.arange(frames.lon.shape[0])
+        rows = _rows_at(t_index, rows[row_mask] if row_mask is not None else rows)
         if show in ("particles", "both") and active and not filtered_btn.isChecked():
             # all particles: the ones the filters leave out light gray, under the filtered ones
             idx_all, along_all = _in_band(np.arange(frames.lon.shape[0]), t_index)
@@ -6955,13 +6981,9 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             idx, along = _in_band(rows, t_index)
             if len(idx):
                 z = np.asarray(frames.values_at("z", t_index, rows[idx], wait=False), dtype=float)
-                colors = np.asarray(points_layer.face_color)
-                if len(colors) == len(rows):
-                    colors = colors[idx].copy()
-                    # the map's plain particle colour (yellow) dark gray on the white plot; Color by kept
-                    base = np.asarray(_resolve_rgba(points_layer.current_face_color, (1.0, 1.0, 0.0, 1.0)))[:3]
-                    colors[np.all(np.isclose(colors[:, :3], base, atol=0.01), axis=1), :3] = 0.25
-                else:
+                # Color by's colours (of every one, drawn on the map or not), else dark gray on the white plot
+                colors = colors_at(rows[idx], t_index) if colors_at is not None else None
+                if colors is None:
                     colors = "0.25"
                 ax.scatter(along / 1000, -np.nan_to_num(z), s=6, c=colors, edgecolors="none", zorder=3)
                 n_shown += len(idx)
@@ -6988,34 +7010,55 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
 
     def _on_width(value):
         state["width"] = value * 1000.0
+        if state["sel"] is not None and state["sel"] < len(state["widths"]):
+            state["widths"][state["sel"]] = state["width"]
+        _draw_band()
+        update()
+
+    def _recolor():
+        """the selected transect cyan, the others gray"""
+        if len(line_layer.data):
+            colors = np.tile([0.7, 0.7, 0.7, 0.8], (len(line_layer.data), 1))
+            if state["sel"] is not None:
+                colors[state["sel"]] = [0.0, 1.0, 1.0, 1.0]
+            line_layer.edge_color = colors
+
+    def _select(i):
+        """transect i (None: none) the one in the panel, with its band on the map"""
+        state["sel"] = i
+        _recolor()
+        try:
+            frames.load_in_background("z")  # until then each output time's depth from the file
+            state["geom"] = _geometry()
+        except Exception:
+            import traceback
+            log(f"transect failed:\n{traceback.format_exc()}")
+            state["geom"] = None
+        if i is not None:
+            if state["widths"][i] is None:  # a new one: a band 5 % of its length wide
+                length = state["geom"]["cum"][-1] if state["geom"] is not None else 0.0
+                state["widths"][i] = float(np.clip(round(0.05 * length / 100) / 10, 0.1, 50.0)) * 1000.0
+            state["width"] = state["widths"][i]
+            width_box.set_value(state["width"] / 1000)
         _draw_band()
         update()
 
     def _on_line_changed():
         if getattr(line_layer, "_is_creating", False):
             return
-        if line_layer.mode == "add_path":
+        if line_layer.mode == "add_polyline":
             line_layer.mode = "pan_zoom"
             if state["layer_before"] is not None:
                 viewer.layers.selection.active = state["layer_before"]
-        if len(line_layer.data) > 1:  # one transect: the new one replaces the old
-            line_layer.selected_data = set(range(len(line_layer.data) - 1))
-            line_layer.remove_selected()
-            return  # its own data event comes back here
-        try:
-            frames.load_in_background("z")  # until then each output time's depth from the file
-            state["geom"] = _geometry()
-            if state["new"] and state["geom"] is not None:  # a new transect: a band 5 % of its length wide
-                state["new"] = False
-                width_km = float(np.clip(round(0.05 * state["geom"]["cum"][-1] / 100) / 10, 0.1, 50.0))
-                state["width"] = width_km * 1000.0
-                width_box.set_value(width_km)
-        except Exception:
-            import traceback
-            log(f"transect failed:\n{traceback.format_exc()}")
-            state["geom"] = None
-        _draw_band()
-        update()
+        n, widths, sel = len(line_layer.data), state["widths"], state["sel"]
+        if n > len(widths):  # drawn (or pasted with napari's own tools): the newest selected
+            widths.extend([None] * (n - len(widths)))
+            sel = n - 1
+        elif n < len(widths):  # removed with napari's own tools
+            del widths[n:]
+        if sel is not None and sel >= n:
+            sel = n - 1 if n else None
+        _select(sel)
 
     def _on_draw():
         if viewer.dims.ndisplay == 3:  # napari draws shapes on the map only: back to it, then draw
@@ -7027,27 +7070,62 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         if viewer.layers.selection.active is not line_layer:
             state["layer_before"] = viewer.layers.selection.active
         viewer.layers.selection.active = line_layer
-        line_layer.mode = "add_path"
-        state["new"] = True
+        line_layer.mode = "add_polyline"
 
     def _on_clear():
-        line_layer.data = []
+        """the selected transect removed, the last of the others selected"""
+        i = state["sel"]
+        if i is None or i >= len(line_layer.data):
+            return
+        del state["widths"][i]
+        data = list(line_layer.data)
+        del data[i]
+        state["sel"] = len(data) - 1 if data else None
+        line_layer.data = data
+
+    def _feature():
+        """the selected transect as a GeoJSON feature (line, band width, cells); None without one"""
+        if state["sel"] is None or state["sel"] >= len(line_layer.data):
+            return None
+        v = np.asarray(line_layer.data[state["sel"]])[:, -2:]
+        lon, lat = from_display_xy(v[:, 0], v[:, 1], projection)
+        return {"type": "Feature",
+                "geometry": {"type": "LineString",
+                             "coordinates": [[round(float(a), 6), round(float(b), 6)] for a, b in zip(lon, lat)]},
+                "properties": {"band_width_km": state["width"] / 1000, "cells_along": cells["along"],
+                               "cells_depth": cells["depth"]}}
+
+    def _line_of(obj):
+        """(lon/lat coordinates, properties) of the first line in GeoJSON obj"""
+        features = obj.get("features", [obj]) if obj.get("type") == "FeatureCollection" else [obj]
+        feature = next(f for f in features if (f.get("geometry") or f).get("type") == "LineString")
+        coords = np.asarray((feature.get("geometry") or feature)["coordinates"], dtype=float)
+        return coords, feature.get("properties") or {}
+
+    def _add(coords, props, apart=False):
+        """a transect of lon/lat coords added and selected, its band width from props (else 5 % of its
+        length); apart: moved down and right off any transect at the same place (a paste)"""
+        row, col = to_display_xy(coords[:, 0], coords[:, 1], projection)
+        v = np.column_stack([row, col])
+        step = 20.0 / max(viewer.camera.zoom, 1e-12)  # 20 pixels
+        while apart and any(len(w) == len(v) and np.allclose(np.asarray(w)[:, -2:], v, atol=step / 4)
+                            for w in line_layer.data):
+            v = v + step
+        width = props.get("band_width_km")
+        state["widths"].append(None if width is None else float(np.clip(float(width), 0.1, 50.0)) * 1000)
+        state["sel"] = len(state["widths"]) - 1
+        list_when_used.now(line_layer)
+        line_layer.add_paths([v])
 
     def _on_save():
-        if not len(line_layer.data):
+        feature = _feature()
+        if feature is None:
             return
         path, _ = QFileDialog.getSaveFileName(panel, "Save transect", state.get("dir", ""), "GeoJSON (*.geojson)")
         if not path:
             return
         if not path.lower().endswith((".geojson", ".json")):
             path += ".geojson"
-        v = np.asarray(line_layer.data[-1])[:, -2:]
-        lon, lat = from_display_xy(v[:, 0], v[:, 1], projection)
-        feature = {"type": "Feature",
-                   "geometry": {"type": "LineString",
-                                "coordinates": [[round(float(a), 6), round(float(b), 6)] for a, b in zip(lon, lat)]},
-                   "properties": {"band_width_km": state["width"] / 1000, "cells_along": cells["along"],
-                                  "cells_depth": cells["depth"]}}
         with open(path, "w") as fh:
             json.dump(feature, fh, indent=1)
         state["dir"] = os.path.dirname(path)
@@ -7061,29 +7139,185 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         state["dir"] = os.path.dirname(path)
         try:
             with open(path) as fh:
-                obj = json.load(fh)
-            features = obj.get("features", [obj]) if obj.get("type") == "FeatureCollection" else [obj]
-            feature = next(f for f in features
-                           if (f.get("geometry") or f).get("type") == "LineString")
-            coords = np.asarray((feature.get("geometry") or feature)["coordinates"], dtype=float)
+                coords, props = _line_of(json.load(fh))
         except (OSError, ValueError, KeyError, StopIteration, AttributeError) as err:
             QMessageBox.warning(panel, "Load transect", f"No transect line in {path}:\n{err}")
             return
-        props = feature.get("properties") or {}
-        if "band_width_km" in props:
-            state["width"] = float(np.clip(float(props["band_width_km"]), 0.1, 50.0)) * 1000
-            width_box.set_value(state["width"] / 1000)
         for axis in cells:
             if f"cells_{axis}" in props:
                 cells[axis] = int(np.clip(int(props[f"cells_{axis}"]), 2, 500))
                 cell_boxes[axis].set_value(cells[axis])
-        state["new"] = False  # keep the saved band width
-        row, col = to_display_xy(coords[:, 0], coords[:, 1], projection)
-        list_when_used.now(line_layer)
-        line_layer.data = []
-        line_layer.add_paths([np.column_stack([row, col])])
+        _add(coords, props)
         log(f"transect loaded: {path}")
 
+    def _on_copy():  # as GeoJSON text: pasted in this or another alibi, or anywhere as text
+        feature = _feature()
+        if feature is not None:
+            QApplication.clipboard().setText(json.dumps(feature))
+            log("transect copied")
+
+    def _on_paste():
+        try:
+            coords, props = _line_of(json.loads(QApplication.clipboard().text()))
+        except (ValueError, KeyError, StopIteration, AttributeError, TypeError):
+            log("paste: no transect in the clipboard")
+            return
+        dock.setVisible(True)
+        _add(coords, props, apart=True)
+        log("transect pasted")
+
+    def _on_delete():
+        """Delete on the map: the selected transect removed, once confirmed; with a layer's tool on (an area
+        being edited, ...) napari's own Delete instead, which this key would otherwise take from it"""
+        active = viewer.layers.selection.active
+        if getattr(active, "mode", "pan_zoom") != "pan_zoom":
+            if hasattr(active, "remove_selected"):
+                active.remove_selected()
+            return
+        _confirm_delete()
+
+    def _confirm_delete():
+        if state["sel"] is None:
+            return
+        answer = QMessageBox.question(panel, "Delete transect", "Delete the selected transect (cyan on the map)?",
+                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer == QMessageBox.Yes:
+            _on_clear()
+
+    def _px_from(v, pos):
+        """distance (screen pixels) of display position pos from the line through display points v"""
+        a, d = v[:-1], np.diff(v, axis=0)
+        t = np.clip(((pos - a) * d).sum(axis=1) / np.maximum((d * d).sum(axis=1), 1e-30), 0.0, 1.0)
+        return float(np.min(np.hypot(*(a + t[:, None] * d - pos).T))) * viewer.camera.zoom
+
+    def _grab(event):
+        """('end0'/'end1', None) with the pointer on an end of the selected transect, ('width', None) on its
+        band's edge, ('move', None) on it, ('pick', i) on transect i, another one (within a few pixels),
+        else (None, None)"""
+        active = viewer.layers.selection.active
+        if (not len(line_layer.data) or viewer.dims.ndisplay == 3 or not line_layer.visible
+                or getattr(active, "mode", "pan_zoom") != "pan_zoom"):  # not while a layer's tool is on
+            return None, None
+        pos = np.asarray(event.position, dtype=float)[list(viewer.dims.displayed)]
+        sel, geom = state["sel"], state["geom"]
+        if sel is not None and geom is not None:
+            ends = np.asarray(line_layer.data[sel], dtype=float)[[0, -1], -2:]
+            in_px = np.hypot(*(ends - pos).T) * viewer.camera.zoom
+            if in_px.min() < 8:
+                return f"end{int(np.argmin(in_px))}", None
+            near = pos + [0.0, 6.0 / max(viewer.camera.zoom, 1e-12)]  # 6 pixels to the right
+            lon, lat = from_display_xy([pos[0], near[0]], [pos[1], near[1]], projection)
+            x, y = geom["to_m"].transform(lon, lat)
+            tol = float(np.hypot(x[1] - x[0], y[1] - y[0]))
+            _, across = _along(geom, np.array([x[0]]), np.array([y[0]]))
+            across, half = float(across[0]), state["width"] / 2
+            if abs(across - half) < tol and abs(across - half) < across:
+                return "width", None
+            if across < tol:
+                return "move", None
+        for i, v in enumerate(line_layer.data):
+            if i != sel and len(v) > 1 and _px_from(np.asarray(v, dtype=float)[:, -2:], pos) < 6:
+                return "pick", i
+        return None, None
+
+    def _hover(_viewer, event):
+        if event.is_dragging:
+            return
+        kind, _ = _grab(event)
+        if kind == state.get("hover"):
+            return
+        state["hover"] = kind
+        active = viewer.layers.selection.active
+        viewer.cursor.style = ({"move": "pointing", "pick": "pointing", "width": "cross", "end0": "crosshair",
+                                "end1": "crosshair"}.get(kind) or getattr(active, "cursor", "standard"))
+        set_canvas_status(viewer, "transect", {"move": "drag: move the transect",
+                                               "pick": "click: this transect in the panel, drag: move it",
+                                               "width": "drag: the band's width",
+                                               "end0": "drag: turn and stretch it around the other end",
+                                               "end1": "drag: turn and stretch it around the other end"}.get(kind, ""))
+
+    def _set_line(line):
+        data = list(line_layer.data)
+        data[state["sel"]] = line
+        line_layer.data = data
+
+    def _drag(_viewer, event):
+        """drag the selected transect (on it), an end (turned and stretched around the other end) or the
+        band's edge (its width), not the map; another transect: selected, and dragged too"""
+        kind, i = _grab(event)
+        if kind is not None and event.button == 2:  # right click on a transect: its menu
+            if kind == "pick":
+                _select(i)
+            from qtpy.QtGui import QCursor
+            from qtpy.QtWidgets import QMenu
+            menu = QMenu(viewer.window._qt_viewer.canvas.native)
+            menu.addAction("Copy\tCtrl+C", _on_copy)
+            menu.addAction("Paste\tCtrl+V", _on_paste)
+            menu.addAction("Delete…\tDelete", _confirm_delete)
+            menu.popup(QCursor.pos())  # not exec(): no nested event loop inside napari's mouse event
+            state["menu"] = menu  # kept alive while shown
+            return
+        if kind is None or event.button != 1:
+            return
+        if kind == "pick":
+            _select(i)
+            kind = "move"
+        displayed = list(viewer.dims.displayed)
+        start = np.asarray(event.position, dtype=float)[displayed]
+        line0 = np.asarray(line_layer.data[state["sel"]], dtype=float)
+        band0 = [np.asarray(b, dtype=float) for b in band_layer.data]
+        pan = viewer.camera.mouse_pan
+        viewer.camera.mouse_pan = False
+        try:
+            yield
+            while event.type == "mouse_move":
+                pos = np.asarray(event.position, dtype=float)[displayed]
+                if kind == "move":  # the band along with it; its plot once the line stops
+                    _set_line(line0 + np.r_[np.zeros(line0.shape[1] - 2), pos - start])
+                    band_layer.data = [b + np.r_[np.zeros(b.shape[1] - 2), pos - start] for b in band0]
+                elif kind in ("end0", "end1"):  # every point turned and scaled around the other end, as on screen
+                    to_c = lambda rc: rc[..., 0] + 1j * rc[..., 1]
+                    grabbed, pivot = (line0[0, -2:], line0[-1, -2:]) if kind == "end0" else (line0[-1, -2:], line0[0, -2:])
+                    if np.hypot(*(grabbed - pivot)) > 0 and np.hypot(*(pos - pivot)) > 0:
+                        z = to_c(pivot) + (to_c(line0[:, -2:]) - to_c(pivot)) * (to_c(pos) - to_c(pivot)) / (to_c(grabbed) - to_c(pivot))
+                        line = line0.copy()
+                        line[:, -2], line[:, -1] = z.real, z.imag
+                        _set_line(line)
+                        band_layer.data = []  # drawn again for the new line once it stops
+                else:
+                    geom = state["geom"]
+                    lon, lat = from_display_xy([pos[0]], [pos[1]], projection)
+                    x, y = geom["to_m"].transform(lon, lat)
+                    _, across = _along(geom, np.asarray(x), np.asarray(y))
+                    if np.isfinite(across[0]):
+                        width_km = float(np.clip(round(2 * across[0] / 100) / 10, 0.1, 50.0))
+                        if width_km != width_box.value:
+                            width_box.set_value(width_km)
+                            state["width"] = width_km * 1000.0
+                            _draw_band()
+                yield
+        finally:
+            viewer.camera.mouse_pan = pan
+        if kind == "width":
+            _on_width(state["width"] / 1000)
+
+    viewer.mouse_move_callbacks.append(_hover)
+    viewer.mouse_drag_callbacks.append(_drag)
+    # Ctrl+C / Ctrl+V / Delete on the map, while the panel is shown
+    try:
+        from qtpy.QtGui import QShortcut
+    except ImportError:
+        from qtpy.QtWidgets import QShortcut
+    from qtpy.QtGui import QKeySequence
+    from qtpy.QtWidgets import QApplication
+    shortcuts = []
+    for keys, action in ((QKeySequence.Copy, _on_copy), (QKeySequence.Paste, _on_paste),
+                         (Qt.Key_Delete, _on_delete)):
+        shortcut = QShortcut(QKeySequence(keys), viewer.window._qt_viewer.canvas.native)
+        shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+        shortcut.setEnabled(False)
+        shortcut.activated.connect(action)
+        shortcuts.append(shortcut)
     draw_btn.clicked.connect(_on_draw)
     clear_btn.clicked.connect(_on_clear)
     save_btn.clicked.connect(lambda: _on_save())
@@ -7094,6 +7328,8 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
     def _panel_shown(visible):  # the transect line and band only with the panel
         for layer in (line_layer, band_layer):
             layer.visible = visible
+        for shortcut in shortcuts:
+            shortcut.setEnabled(visible)
         if visible:
             update()
     dock.visibilityChanged.connect(_panel_shown)
@@ -9114,7 +9350,10 @@ def main():
     update_transect = _setup_transect(viewer, frames, projection, points_layer, get_current_rows,
                                       get_current_t_index, add_dock, time_labels, viewer_io.species_names(ds),
                                       args.conc_period, lambda: (frames.row_mask, set_color_by.get_filter()),
-                                      compound=viewer_io.compound_name(ds))
+                                      compound=viewer_io.compound_name(ds),
+                                      seafloor_beyond=viewer_io.seafloor_beyond_norkyst(ds),
+                                      colors_at=set_color_by.colors_at)
+    log(f"transect: the seafloor beyond Norkyst from {viewer_io.seafloor_beyond_norkyst(ds).upper()}")
     update_frame.after.append(update_transect)
     for _name, _dock in (("Transect", update_transect.dock), ("Inspector", inspector_dock)):
         bind_dock(_name, _dock)
