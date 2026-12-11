@@ -35,6 +35,9 @@ p.add_argument("--products", nargs="+", default=None,
                help="as conc_stack.py --products: also write these fields")
 p.add_argument("--z-edges", type=float, nargs="+", default=list(viewer_io.DEFAULT_Z_EDGES))
 p.add_argument("--min-depth", type=float, default=None)
+p.add_argument("--weights", default=None,
+               help="per-particle factor on the mass: .npy or text file, one value per trajectory (as alibi.py's)")
+p.add_argument("--prefix", default="", help="before the output file names, e.g. tpah_ for weighted maps")
 p.add_argument("-o", "--out-dir", default=None, help="default: next to the input")
 args = p.parse_args()
 viewer_io.apply_config(args.config)
@@ -44,7 +47,8 @@ params = {
     "mode": args.mode, "zlevels": args.zlevels, "surface_only": args.surface_only, "bounds": None,
     "edge_crop_cells": args.edge_crop_cells, "grid": args.grid, "cell_assign": args.cell_assign,
     "cache_format": viewer_io.MESH_CACHE_FORMAT_VERSION, "res_km": args.conc_res_km,
-    "grid_file": args.grid_file, "weights": None,
+    "grid_file": args.grid_file,
+    "weights": (os.path.realpath(args.weights), os.stat(args.weights).st_mtime) if args.weights else None,
 }
 if args.products:
     params.update(products=args.products, z_edges=args.z_edges, min_depth=args.min_depth)
@@ -94,6 +98,7 @@ periods = np.arange(len(t_edges) - 1)
 depth = f"zlevels {args.zlevels}" + (", the surface band" if args.surface_only else "")
 attrs = {"source": args.input, "grid": args.grid, "averaging": mode, "cell_assign": args.cell_assign,
          "edge_crop_cells": args.edge_crop_cells, "particles_loaded": "all",
+         **({"weights": os.path.realpath(args.weights)} if args.weights else {}),
          "history": time.strftime("%Y-%m-%d %H:%M") + " export_conc_stack.py from " + os.path.basename(cache_path)}
 out_dir = args.out_dir or os.path.dirname(os.path.abspath(args.input))
 suffix = f"_{str(t_edges[0])[:10]}_{str(t_edges[-1])[:10]}" if args.start or args.end else ""
@@ -116,7 +121,7 @@ for name, units, long_name, extra in outputs:
     for k in periods:
         values = np.nan_to_num(np.asarray(stack[k])) > 0
         keep |= values.any(axis=0) if values.ndim == 2 else values
-    path = os.path.join(out_dir, f"concentration_{name}_{args.grid}_{mode}{suffix}.nc")
+    path = os.path.join(out_dir, f"{args.prefix}concentration_{name}_{args.grid}_{mode}{suffix}.nc")
     var = {"water": "water_concentration", "sediment": "sediment_concentration"}.get(name, name)
     shape = viewer_io.export_concentration_netcdf(
         path, geo, {var: (stack, units, long_name)}, t_edges, periods,

@@ -6,7 +6,7 @@ times at a time. The viewer started on the same file with the same options then 
       --cell-assign native-index --workers 36 --config site.toml
 
 Made for the whole file; the viewer also uses it with --start/--end (the periods of that window)
-and --output-step/--every, not with --passing-bounds/--weights or a particle filter. Grids
+and --output-step/--every and the same --weights, not with --passing-bounds or a particle filter. Grids
 norkyst/topaz5/havtrykk, and the default gshhg coastline.
 """
 import argparse
@@ -39,6 +39,8 @@ p.add_argument("--z-edges", type=float, nargs="+", default=list(viewer_io.DEFAUL
                help="water_3d layer edges, m, positive down")
 p.add_argument("--min-depth", type=float, default=None,
                help="products: use at least this seafloor depth (m) for the water volume")
+p.add_argument("--weights", default=None,
+               help="per-particle factor on the mass: .npy or text file, one value per trajectory (as alibi.py's)")
 p.add_argument("--workers", type=int, default=8)
 p.add_argument("--config", default=None)
 args = p.parse_args()
@@ -49,7 +51,8 @@ params = {
     "mode": args.mode, "zlevels": args.zlevels, "surface_only": args.surface_only, "bounds": None,
     "edge_crop_cells": args.edge_crop_cells, "grid": args.grid, "cell_assign": args.cell_assign,
     "cache_format": viewer_io.MESH_CACHE_FORMAT_VERSION, "res_km": args.conc_res_km,
-    "grid_file": args.grid_file, "weights": None,
+    "grid_file": args.grid_file,
+    "weights": (os.path.realpath(args.weights), os.stat(args.weights).st_mtime) if args.weights else None,
 }
 plain_cache_path = viewer_io.concentration_cache_path(args.input, "mesh", params)
 if args.products:
@@ -83,6 +86,9 @@ class Columns:
 
 
 _DS = [None, None]
+WEIGHTS = None
+if args.weights:
+    WEIGHTS = np.load(args.weights) if args.weights.endswith(".npy") else np.loadtxt(args.weights)
 
 
 def dataset():
@@ -96,7 +102,8 @@ def read(var, w0, w1):
     if var == "mass":
         weight_var, factor, _ = viewer_io.particle_weight(ds)
         values = ds[weight_var][:, w0:w1].values
-        return values if factor == 1.0 else values * factor
+        values = values if factor == 1.0 else values * factor
+        return values if WEIGHTS is None else values * WEIGHTS[:, None]
     if ds[var].dims == ("trajectory",):
         return np.broadcast_to(ds[var].values.astype(np.float32)[:, None], (ds.sizes["trajectory"], w1 - w0))
     return ds[var][:, w0:w1].values
@@ -131,6 +138,8 @@ if __name__ == "__main__":
     names = viewer_io.species_names(ds)
     times = ds["time"].values
     N_TRAJ, N_TIME = ds.sizes["trajectory"], ds.sizes["time"]
+    if WEIGHTS is not None and WEIGHTS.shape != (N_TRAJ,):
+        raise SystemExit(f"--weights: {WEIGHTS.shape} values, the file has {N_TRAJ} particles")
     T_CHUNK = (ds["lon"].encoding.get("chunksizes") or (None, 64))[1]
     t_edges = viewer_io.period_edges(times, viewer_io.PERIOD_FREQ[args.mode])
     n_t = len(t_edges) - 1

@@ -35,6 +35,9 @@ p.add_argument("--main", action=argparse.BooleanOptionalAction, default=True,
 p.add_argument("--products", nargs="+", default=["sediment_area"], help="as conc_stack.py --products")
 p.add_argument("--z-edges", type=float, nargs="+", default=list(viewer_io.DEFAULT_Z_EDGES))
 p.add_argument("--min-depth", type=float, default=None)
+p.add_argument("--weights", default=None,
+               help="per-particle factor on the mass: .npy or text file, one value per trajectory (as alibi.py's)")
+p.add_argument("--prefix", default="", help="before the output file names, e.g. tpah_ for weighted maps")
 p.add_argument("-o", "--out-dir", default=None, help="default: next to the input")
 args = p.parse_args()
 viewer_io.apply_config(args.config)
@@ -60,6 +63,11 @@ def column(var):
 
 weight_var, factor, _ = viewer_io.particle_weight(ds)
 mass = column(weight_var) * factor
+if args.weights:
+    weights = np.load(args.weights) if args.weights.endswith(".npy") else np.loadtxt(args.weights)
+    if weights.shape != (len(mass),):
+        raise SystemExit(f"--weights: {weights.shape} values, the file has {len(mass)} particles")
+    mass = mass * weights[:, None]
 lon, lat, z, specie = (column(v) for v in ("lon", "lat", "z", "specie"))
 print(f"{when}: {np.count_nonzero(np.isfinite(lon))} particles read in {time.time() - t0:.0f} s", flush=True)
 names = viewer_io.species_names(ds)
@@ -101,6 +109,7 @@ attrs = {"source": args.input, "grid": args.grid, "time": str(when), "cell_assig
              "resuspended": "particles in the water at this time but on the bed within bed_window_days before "
                             "it are counted as sediment at their last bed position"} if args.bed_window else {}),
          "edge_crop_cells": args.edge_crop_cells,
+         **({"weights": os.path.realpath(args.weights)} if args.weights else {}),
          "history": time.strftime("%Y-%m-%d %H:%M") + " conc_snapshot.py"}
 fields = [("sediment", out[3], "μg/kg d.w.", "sediment concentration",
            {"depth": f"sediment species at any depth, in the top {viewer_io.SED_MIXING_DEPTH_M:g} m of sediment "
@@ -113,7 +122,7 @@ for name, stack, units, long_name, extra in fields:
     keep = values.any(axis=0) if values.ndim == 2 else values
     var = {"sediment": "sediment_concentration"}.get(name, name)
     bed = f"_bed{args.bed_window:g}d" if args.bed_window else ""
-    path = os.path.join(out_dir, f"concentration_{name}_{args.grid}_{when:%Y-%m-%dT%H%M}{bed}.nc")
+    path = os.path.join(out_dir, f"{args.prefix}concentration_{name}_{args.grid}_{when:%Y-%m-%dT%H%M}{bed}.nc")
     shape = viewer_io.export_concentration_netcdf(
         path, geo, {var: (stack, units, long_name)}, t_edges, [0],
         attrs={"title": f"{long_name} at {when}", **attrs, **extra}, keep=keep,
