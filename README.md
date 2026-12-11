@@ -40,6 +40,20 @@ versions and dependencies: please report the versions you use when something fai
 change PySide6, reinstall `pyside6`, `pyside6-essentials`, `pyside6-addons` and `shiboken6`
 together at the same version.
 
+**Linux desktop: Xorg rather than Wayland.** On Ubuntu 24.04 with GNOME on Wayland, GNOME Shell
+crashed (`GNOME Shell crashed with signal 11` in `journalctl`) while alibi replaced large 3D meshes
+(zooming in 3D with the seafloor detail on, many trajectories in 3D), which ends the whole desktop
+session. Under "Ubuntu on Xorg" (the gear icon at the bottom right of the login screen, after picking
+the user) a GNOME Shell crash does not end the session, and the 3D view also draws more smoothly. Qt
+then needs `libxcb-cursor0` (`Could not load the Qt platform plugin "xcb"`): `sudo apt install
+libxcb-cursor0`, or without sudo, copy the library into PySide6's own folder:
+
+```bash
+apt download libxcb-cursor0 && dpkg -x libxcb-cursor0_*.deb xcbcursor
+cp xcbcursor/usr/lib/x86_64-linux-gnu/libxcb-cursor.so.0* \
+   "$(python -c "import PySide6, os; print(os.path.join(os.path.dirname(PySide6.__file__), 'Qt', 'lib'))")"/
+```
+
 ## Configuration
 
 Site settings (local grid files, data folders, THREDDS URLs, cache folder) are read

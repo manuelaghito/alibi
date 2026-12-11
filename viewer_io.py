@@ -2638,33 +2638,92 @@ def build_seafloor_surface(bounds: tuple = None, *, margin_deg: float = 0.0, max
     return out
 
 
-def seafloor_coast_mesh(lon, lat, depth, index) -> tuple:
-    """build_seafloor_surface's mesh (with_index's index) with each cell's corners too, where the land
-    squares have theirs (the mean of 4 points, as _quad_mesh_geometry): at depth 0 when a cell around is
-    land, else the mean of the 4. Each cell is 4 triangles from its centre to its corners, so the
-    seafloor meets the land squares along their edges: an island of a cell or two is no longer a cone,
-    a channel a cell wide keeps its depth in the middle. The inner cells only, as the land mesh.
-    Returns (lon, lat, depth, faces, (step, i, j)) as build_seafloor_surface, i/j of a corner halfway"""
+def sea_depth_under_land(depth, index, keep=None) -> np.ndarray:
+    """build_seafloor_surface's depth (with_index's index) with each land point but keep's (bool per point)
+    at the nearest sea point's depth"""
+    from scipy.ndimage import distance_transform_edt
+    _step, i, _j = index
+    ny = len(np.unique(i))
+    grid = np.asarray(depth, dtype=np.float32).reshape(ny, -1)
+    if not (grid > 0).any():
+        return grid.ravel()
+    nearest = grid[tuple(distance_transform_edt(grid <= 0, return_distances=False, return_indices=True))]
+    fill = grid <= 0
+    if keep is not None:
+        fill &= ~np.asarray(keep).reshape(grid.shape)
+    return np.where(fill, nearest, grid).ravel()
+
+
+def seafloor_coast_mesh(lon, lat, depth, index, edge: float = 0.05) -> tuple:
+    """build_seafloor_surface's mesh (with_index's index) on the cells' corners, where the land squares have
+    theirs (the mean of 4 points, as _quad_mesh_geometry). A sea cell is 3 x 3 quads: flat at its own depth
+    inside a border edge (a fraction of the cell) wide, the border sloping to the points on the cell's
+    edges, which are at 0 next to land, else at the mean of the two cells (a corner: 0 when a cell around
+    is land, else the mean of the 4). So the seafloor meets the land squares along their edges with a
+    steep slope parallel to the coast, a channel a cell wide keeps its depth all along. A land cell is 2
+    triangles at 0, on its own copies of its corners. The inner cells only, as the land mesh. Returns
+    (lon, lat, depth, faces, (step, i, j)) as build_seafloor_surface, the points' i/j as fractions"""
     step, i, j = index
     ny = len(np.unique(i))
     shape = (ny, np.size(i) // ny)
-    lon, lat, depth, i, j = (np.asarray(a).reshape(shape) for a in (lon, lat, depth, i, j))
+    fields = [np.asarray(a, dtype=np.float64).reshape(shape) for a in (lon, lat, depth, i, j)]
+    depth = fields[2]
 
     def corner(a):
         return 0.25 * (a[:-1, :-1] + a[1:, :-1] + a[:-1, 1:] + a[1:, 1:])
 
     land = depth == 0
     c_land = land[:-1, :-1] | land[1:, :-1] | land[:-1, 1:] | land[1:, 1:]
-    c_depth = np.where(c_land, 0.0, corner(depth.astype(np.float64))).astype(np.float32)
-    c_idx = depth.size + np.arange(c_land.size).reshape(c_land.shape)
-    centre = np.arange(depth.size).reshape(shape)[1:-1, 1:-1]
-    ring = [c_idx[:-1, :-1], c_idx[:-1, 1:], c_idx[1:, 1:], c_idx[1:, :-1]]  # around each inner cell
-    faces = np.concatenate([np.column_stack([centre.ravel(), ring[k].ravel(), ring[(k + 1) % 4].ravel()])
-                            for k in range(4)]).astype(np.int32)
-    return (np.concatenate([lon.ravel(), corner(lon).ravel()]), np.concatenate([lat.ravel(), corner(lat).ravel()]),
-            np.concatenate([depth.ravel().astype(np.float32), c_depth.ravel()]), faces,
-            (step, np.concatenate([i.ravel(), corner(i.astype(float)).ravel()]),
-             np.concatenate([j.ravel(), corner(j.astype(float)).ravel()])))
+    corners = [np.where(c_land, 0.0, corner(f)) if n == 2 else corner(f) for n, f in enumerate(fields)]
+    v = [c.ravel() for c in corners]
+    c_idx = np.arange(c_land.size).reshape(c_land.shape)
+
+    def add(values, keep):
+        """new points (5 fields) where keep; their indices, -1 elsewhere"""
+        idx = np.full(keep.shape, -1)
+        idx[keep] = len(v[0]) + np.arange(int(keep.sum()))
+        for n in range(5):
+            v[n] = np.concatenate([v[n], values[n][keep]])
+        return idx
+
+    # each edge next to sea: 2 points, edge from its ends, at 0 next to land, else the mean of its two cells
+    sides = []
+    for a, b, ca, cb in ((np.s_[:-1, 1:-1], np.s_[1:, 1:-1], np.s_[:, :-1], np.s_[:, 1:]),
+                         (np.s_[1:-1, :-1], np.s_[1:-1, 1:], np.s_[:-1, :], np.s_[1:, :])):
+        keep = ~land[a] | ~land[b]
+        d = np.where(land[a] | land[b], 0.0, 0.5 * (depth[a] + depth[b]))
+        sides.append([add([d if n == 2 else c[ca] + t * (c[cb] - c[ca]) for n, c in enumerate(corners)], keep)
+                      for t in (edge, 1.0 - edge)])
+    (top_l, top_r), (left_t, left_b) = sides  # top: from the left end; left: from the top end
+    inner = np.s_[1:-1, 1:-1]
+    sea = ~land[inner]
+    tl, tr, br, bl = c_idx[:-1, :-1], c_idx[:-1, 1:], c_idx[1:, 1:], c_idx[1:, :-1]
+    plate = {}  # a sea cell's flat middle, bilinear between its corners
+    for r, u in ((1, edge), (2, 1.0 - edge)):
+        for c, w in ((1, edge), (2, 1.0 - edge)):
+            values = [(1 - u) * ((1 - w) * f[:-1, :-1] + w * f[:-1, 1:]) + u * ((1 - w) * f[1:, :-1] + w * f[1:, 1:])
+                      for f in corners]
+            values[2] = depth[inner]
+            plate[r, c] = add(values, sea)
+    grid = [[tl, top_l[:-1, :], top_r[:-1, :], tr],
+            [left_t[:, :-1], plate[1, 1], plate[1, 2], left_t[:, 1:]],
+            [left_b[:, :-1], plate[2, 1], plate[2, 2], left_b[:, 1:]],
+            [bl, top_l[1:, :], top_r[1:, :], br]]
+    grid = [[g.ravel() for g in row] for row in grid]
+    # the land cells on their own copies of their corners: sharing them, a coast slope's points would be
+    # shaded half as the flat land's (a light line down the slope at each corner)
+    on_land = np.zeros(c_land.shape, dtype=bool)
+    for corner_of in (np.s_[:-1, :-1], np.s_[:-1, 1:], np.s_[1:, 1:], np.s_[1:, :-1]):
+        on_land[corner_of] |= ~sea
+    own = add(corners, on_land)
+    l_tl, l_tr, l_br, l_bl = (own[k].ravel() for k in (np.s_[:-1, :-1], np.s_[:-1, 1:], np.s_[1:, 1:], np.s_[1:, :-1]))
+    sea = sea.ravel()
+    faces = [np.column_stack([l_tl, l_tr, l_br])[~sea], np.column_stack([l_tl, l_br, l_bl])[~sea]]
+    for r in range(3):
+        for c in range(3):
+            a, b, d, e = grid[r][c], grid[r][c + 1], grid[r + 1][c + 1], grid[r + 1][c]
+            faces += [np.column_stack([a, b, d])[sea], np.column_stack([a, d, e])[sea]]
+    return v[0], v[1], v[2].astype(np.float32), np.concatenate(faces).astype(np.int32), (step, v[3], v[4])
 
 
 # Same URL skip_readers.py's _topaz_reader uses for "topaz5". model_depth

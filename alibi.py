@@ -1472,8 +1472,8 @@ def parse_args():
                         "once this flag adds the layer).")
     p.add_argument("--3d", dest="three_d", type=float, nargs="?", const=0.0, default=None, metavar="EXAG",
                    help="3D view (napari's 2D/3D button): particles at their depth over the seafloor "
-                        "(Norkyst's, else ETOPO1's), depth exaggerated EXAG times (default: auto, the depth "
-                        "range at 5%% of the width, at most 50; adjustable in the 3D panel). Clicks, "
+                        "(Norkyst's, else ETOPO1's), depth exaggerated EXAG times (default 5; adjustable in the "
+                        "3D panel). Clicks, "
                         "drawing and the other layers stay as in 2D, in the surface plane. Without "
                         "--3d, it is built at the first press of napari's 2D/3D button instead of at start.")
     p.add_argument("--show-bathymetry", action="store_true",
@@ -5807,6 +5807,83 @@ def _seafloor_mesh(depth, row, col, faces, m_per_unit):
     return (np.column_stack([-z / m_per_unit, row, col]), faces, depth)
 
 
+# 3D: Norkyst cells of a seafloor mesh (coarse or detail), ~5 points each (a sea cell 3 x 3 quads, a land cell
+# 2 triangles): ~2 M points, as many as a GL scene safely takes here
+SEAFLOOR_CELLS_3D = 400_000
+def _skirt(depth, row, col, faces, i, j, coarse_index, coarse_depth):
+    """a seafloor detail's mesh with a wall along its outer edge, down (or up) to the coarse seafloor's depth
+    there (coarse_index's (step, i, j) and depths, a grid of rho points): no slit between the two, where one
+    is under the land and the other not"""
+    from scipy.interpolate import RegularGridInterpolator
+    _step, c_i, c_j = coarse_index
+    iu, ju = np.unique(c_i), np.unique(c_j)
+    coarse_at = RegularGridInterpolator((iu, ju), np.asarray(coarse_depth, dtype=np.float64).reshape(len(iu), len(ju)),
+                                        bounds_error=False, fill_value=None)
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    edges, count = np.unique(edges, axis=0, return_counts=True)
+    rim = np.isclose(i, i.min()) | np.isclose(i, i.max()) | np.isclose(j, j.min()) | np.isclose(j, j.max())
+    edges = edges[(count == 1) & rim[edges].all(axis=1)]
+    if not len(edges):
+        return depth, row, col, faces
+    ends = np.unique(edges)
+    low = len(depth) + np.searchsorted(ends, edges)  # each end's copy at the coarse depth
+    wall = np.concatenate([np.column_stack([edges[:, 0], edges[:, 1], low[:, 1]]),
+                           np.column_stack([edges[:, 0], low[:, 1], low[:, 0]])])
+    return (np.concatenate([depth, coarse_at(np.column_stack([i[ends], j[ends]])).astype(depth.dtype)]),
+            np.concatenate([row, row[ends]]), np.concatenate([col, col[ends]]),
+            np.concatenate([faces, wall]).astype(faces.dtype))
+
+
+DETAIL_CELLS_3D = 60_000  # 3D: a seafloor detail's cells (the grid rectangle around the view): ~300 k points, ~1 s
+# 3D: the 800 m seafloor by itself once the view is at most ~95 x 95 km (its grid rectangle up to ~2x: Norkyst's
+# grid is turned)
+AUTO_DETAIL_CELLS = 30_000
+
+
+def _land_skirt(height, row, col, faces, coast_m=1.5, slope=None):
+    """a land relief mesh with a wall from its open edges inland (both ends higher than coast_m: not the
+    coast) down to sea level: no gap to see through where it meets another land mesh (the box's edge).
+    slope (bool per point): such edges with both ends there lowered to 1 m instead, as at the coast: the
+    relief slopes down to the flat land squares around it (a wall there shaded black)"""
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
+    edges, count = np.unique(edges, axis=0, return_counts=True)
+    edges = edges[(count == 1) & (np.asarray(height)[edges] > coast_m).all(axis=1)]
+    if slope is not None:
+        down = slope[edges].all(axis=1)
+        height = np.array(height, copy=True)
+        height[np.unique(edges[down])] = 1.0
+        edges = edges[~down]
+    if not len(edges):
+        return height, row, col, faces
+    ends = np.unique(edges)
+    low = len(height) + np.searchsorted(ends, edges)  # each end's copy at sea level
+    wall = np.concatenate([np.column_stack([edges[:, 0], edges[:, 1], low[:, 1]]),
+                           np.column_stack([edges[:, 0], low[:, 1], low[:, 0]])])
+    return (np.concatenate([height, np.zeros(len(ends), dtype=np.asarray(height).dtype)]),
+            np.concatenate([row, row[ends]]), np.concatenate([col, col[ends]]),
+            np.concatenate([faces, wall]).astype(faces.dtype))
+DEFAULT_EXAGGERATION_3D = 5.0
+
+
+def _seafloor_tiles(mesh, index, n=4):
+    """a seafloor mesh on a grid of rho points (index: (step, i, j)) in n x n tiles: [(its points' indices
+    in the mesh, (vertices, faces, values))], each triangle in one (drawn twice at the seams, the copies
+    flickered)"""
+    verts, faces, values = mesh
+    _step, i, _j = index
+    nx = len(i) // len(np.unique(i))
+    vr, vc = np.divmod(faces[:, 0], nx)  # a triangle's first point: its cell's top left (build_seafloor_surface)
+    rb = np.linspace(0, vr.max() + 1, n + 1).astype(int)
+    cb = np.linspace(0, vc.max() + 1, n + 1).astype(int)
+    out = []
+    for a in range(n):
+        for b in range(n):
+            keep = (vr >= rb[a]) & (vr < rb[a + 1]) & (vc >= cb[b]) & (vc < cb[b + 1])
+            if not keep.any():
+                continue
+            used, local = np.unique(faces[keep], return_inverse=True)
+            out.append((used, (verts[used], local.reshape(-1, 3).astype(np.int32), values[used])))
+    return out
 TRANSECT_MIN_S = 0.25  # the transect plot redrawn at most 4 times a second while playing
 
 # the 3D seafloor: light to a middle blue to deep navy, gamma < 1 so the shelf's few hundred metres get
@@ -5848,7 +5925,7 @@ LAND_3D_COLORS = [[0.74, 0.62, 0.38, 1.0], [0.56, 0.40, 0.22, 1.0], [0.34, 0.22,
 def meshes_3d(args, land_bounds, land):
     """_meshes_3d, kept in viewer_io.GRID_CACHE_DIR per box, land and coarse land (~11 s to make)"""
     parts = [[round(float(x), 6) for x in land_bounds], land, LAND_BOUNDS_MARGIN_DEG, coarse_land_deg(args),
-             viewer_io.COASTLINE if land == "gshhg" else None, 1]
+             viewer_io.COASTLINE if land == "gshhg" else None, 7]
     key = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]
     # pickled: index is (step, i, j); written and read by alibi only, in the user's own cache folder
     path = os.path.join(viewer_io.GRID_CACHE_DIR, f"meshes_3d_{key}.pkl")
@@ -5885,7 +5962,19 @@ def _meshes_3d(args, land_bounds, land):
                 land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, with_index=True, with_land_faces=True)
             out["sea_grid"] = (lon, lat, depth, faces, land_faces, index)
             # drawn with the cells' corners: the seafloor meets the land squares (no cones under small islands)
-            lon, lat, depth, faces, index = viewer_io.seafloor_coast_mesh(lon, lat, depth, index)
+            lon, lat, depth, _, index = viewer_io.build_seafloor_surface(
+                land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG, max_vertices=SEAFLOOR_CELLS_3D, with_index=True)
+            if index[0] == 1:
+                lon, lat, depth, faces, index = viewer_io.seafloor_coast_mesh(lon, lat, depth, index)
+            else:
+                # coarser than the land squares: a smooth surface through every few rho points, at 0 only where
+                # all the 800 m cells around are land (its slopes under the land squares, no light strips where
+                # their coast differs); other land points at the nearest sea's depth (islets of less than a
+                # coarse cell float)
+                lon, lat, depth, faces, land_faces, index = out["sea_grid"]
+                near_sea = np.zeros(len(depth), dtype=bool)
+                near_sea[faces[~land_faces].ravel()] = True
+                depth = viewer_io.sea_depth_under_land(depth, index, keep=~near_sea)
             faces = clip_faces(lat, lon, faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)  # as the land
             out["sea"] = (lon, lat, depth, faces, index)
             log(f"3D: seafloor of {len(lon)} points, {len(faces)} faces")
@@ -5985,8 +6074,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     if meshes is None:
         meshes = meshes_3d(args, land_bounds, land)
     extent_m, deep_m, sea_grid = None, None, meshes.get("sea_grid")
-    seafloor, coarse, coarse_index, detail_layer = None, None, None, [None]
-    sea_colormap = NapariColormap(SEA_DEPTH_COLORS, name="sea depth")
+    seafloor, coarse, coarse_index, detail_layer, seafloor_tiles = None, None, None, [None], []
+    # depth 0 (the coast, where the seafloor meets the land) in the land's colour: a steep coast slope fades
+    # from it to the seafloor's (colours per point, blended over a triangle), not from the shallow white
+    sea_colormap = NapariColormap([LAND_3D_COLORS[0]] + SEA_DEPTH_COLORS, controls=[0.0, 1e-4, 0.5, 1.0],
+                                  name="sea depth")
     if meshes.get("sea") is not None:
         lon, lat, depth, faces, coarse_index = meshes["sea"]
         row, col = to_display_xy(lon, lat, projection)
@@ -5996,9 +6088,16 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         sea_limits = (0.0, deep_m or max(float(depth.max()), 1.0))
         coarse = _seafloor_mesh(depth, row, col, faces, m_per_unit)
         name = "seafloor" if coarse_index is not None else "seafloor (ETOPO1)"
-        seafloor = napari.layers.Surface(coarse, name=name, colormap=sea_colormap, shading="smooth",
-                                         gamma=SEA_DEPTH_GAMMA, contrast_limits=sea_limits)
-        layers.append(seafloor)
+        # coarser than 800 m: in tiles, so a seafloor detail only sends the few it cuts again
+        tiles = (_seafloor_tiles(coarse, coarse_index) if coarse_index is not None and coarse_index[0] > 1
+                 else [(None, coarse)])
+        for k, (used, data) in enumerate(tiles):
+            layer = napari.layers.Surface(data, name=name if len(tiles) == 1 else f"{name} {k + 1}/{len(tiles)}",
+                                          colormap=sea_colormap, shading="smooth", gamma=SEA_DEPTH_GAMMA,
+                                          contrast_limits=sea_limits)
+            seafloor_tiles.append({"layer": layer, "used": used, "data": data, "cut": False})
+            layers.append(layer)
+        seafloor = seafloor_tiles[0]["layer"]
     relief_factor = 0.08  # land heights at 1/12.5 of the depth exaggeration: mountains stay hills
     relief = None
     if seafloor is not None and meshes.get("topaz_sea") is not None:
@@ -6012,6 +6111,10 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     if meshes.get("relief") is not None:
         lon, lat, height, faces = meshes["relief"]
         row, col = to_display_xy(lon, lat, projection)
+        lat_min, lat_max, lon_min, lon_max = land_bounds
+        m = LAND_BOUNDS_MARGIN_DEG - 0.05  # inside the box: the relief's edge there borders the flat land
+        height, row, col, faces = _land_skirt(height, row, col, faces, slope=(
+            (lat > lat_min - m) & (lat < lat_max + m) & (lon > lon_min - m) & (lon < lon_max + m)))
         relief = napari.layers.Surface((np.column_stack([height / m_per_unit, row, col]), faces, height),
                                        name="land relief", colormap=terrain, shading="smooth",
                                        contrast_limits=(0, max(float(height.max()), 1.0)))
@@ -6026,6 +6129,8 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         faces = faces[np.isfinite(row[faces]).all(axis=1) & np.isfinite(col[faces]).all(axis=1)]
         if not len(faces):
             continue
+        if key == "relief_around":
+            values, row, col, faces = _land_skirt(values, row, col, faces)
         data = (_seafloor_mesh(values, row, col, faces, m_per_unit) if key == "sea_around"
                 else (np.column_stack([values / m_per_unit, row, col]), faces, values))
         layers.append(napari.layers.Surface(data, name=name, colormap=base.colormap, shading="smooth",
@@ -6034,7 +6139,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         r0, r1, c0, c1 = frames.disp_extent
         extent_m = max(r1 - r0, c1 - c0) * m_per_unit
         deep_m = max(float(np.nanmax(-viewer_io.flat_values(frames.extra["z"]))), 1.0)
-    exag = args.three_d or float(np.clip(round(0.05 * extent_m / deep_m), 1, 50))  # shallow runs: not 10000s
+    exag = args.three_d or DEFAULT_EXAGGERATION_3D
     log(f"3D: vertical exaggeration {exag:g} (extent {extent_m / 1000:.0f} km, deep {deep_m:.0f} m)")
 
     panel = QWidget()
@@ -6089,43 +6194,90 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             depth_tint["changed"]()
     tint.toggled.connect(_tint_toggled)
     row_layout.addWidget(tint)
-    detail_btn = QPushButton("seafloor detail")
-    detail_btn.setToolTip("Rebuild the seafloor in view at Norkyst's full resolution (800 m); "
-                          "click again after moving to another area")
+    detail_btn = QCheckBox("seafloor detail")
+    detail_btn.setToolTip("On: the seafloor in view at Norkyst's full resolution (800 m), made again when the view "
+                          "stops moving, zoomed in enough (GNOME Shell on Wayland has crashed while zooming with "
+                          "it, and without alibi too: switch it off if it happens again). Off: the coarse one")
     detail_btn.setEnabled(sea_grid is not None and coarse_index[0] > 1)
     if sea_grid is not None and coarse_index[0] == 1:
         detail_btn.setToolTip("The seafloor is already at Norkyst's full resolution (800 m)")
-    detail_btn.clicked.connect(lambda: _seafloor_detail())
+    detail_btn.setChecked(False)  # GNOME Shell (Wayland) crashed the second a detail was shown, 3 times
+    detail_btn.toggled.connect(lambda on: _seafloor_detail() if on else _detail_off())
     row_layout.addWidget(detail_btn)
+    detail_state = {"busy": False, "again": False, "bounds": None, "step": None}
 
-    def _seafloor_detail():
-        """the Norkyst seafloor in view at full resolution (at most 2 M points), cut out of the coarse one"""
-        if viewer.dims.ndisplay != 3:
-            return
-        width, height = viewer.window._qt_viewer.canvas.size
+    def _view_bounds():
+        height, width = viewer.window._qt_viewer.canvas.size  # napari: (height, width)
         r0, r1, c0, c1 = _camera_view_bounds(cam.center, cam.zoom, (height, width), margin=0.25)
         rr, cc = np.meshgrid(np.linspace(r0, r1, 9), np.linspace(c0, c1, 9))
         v_lon, v_lat = from_display_xy(rr.ravel(), cc.ravel(), projection)
-        bounds = (float(np.min(v_lat)), float(np.max(v_lat)), float(np.min(v_lon)), float(np.max(v_lon)))
-        try:
-            # at most ~2 M points with the corners, as before them
-            d_lon, d_lat, d_depth, _faces, d_index = viewer_io.build_seafloor_surface(
-                bounds, max_vertices=1_000_000, with_index=True)
-            d_lon, d_lat, d_depth, d_faces, (d_step, d_i, d_j) = viewer_io.seafloor_coast_mesh(
-                d_lon, d_lat, d_depth, d_index)
-        except (Exception, SystemExit) as err:
-            log(f"3D: no seafloor detail here ({err})")
+        return float(np.min(v_lat)), float(np.max(v_lat)), float(np.min(v_lon)), float(np.max(v_lon))
+
+    def _seafloor_detail(auto=False):
+        """the Norkyst seafloor in view at full resolution (at most DETAIL_CELLS_3D cells), cut out of the
+        coarse one; made on a thread. auto (the view stopped moving): only zoomed in to at most
+        AUTO_DETAIL_CELLS 800 m cells (with the margin) and when the view is not already inside the 800 m detail"""
+        if viewer.dims.ndisplay != 3 or not detail_btn.isChecked():
             return
-        if d_step >= coarse_index[0]:
-            log("3D: seafloor detail: the view is too large for more detail, zoom in")
+        bounds = _view_bounds()
+        if auto:
+            km2 = (bounds[1] - bounds[0]) * (bounds[3] - bounds[2]) * 111.2 ** 2 * np.cos(
+                np.radians(0.5 * (bounds[0] + bounds[1])))
+            old = detail_state["bounds"]
+            if (km2 / 0.64 > AUTO_DETAIL_CELLS
+                    or (old is not None and detail_state["step"] == 1 and old[0] <= bounds[0]
+                        and bounds[1] <= old[1] and old[2] <= bounds[2] and bounds[3] <= old[3])):
+                return
+        if detail_state["busy"]:
+            detail_state["again"] = True
             return
-        d_faces = clip_faces(d_lat, d_lon, d_faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)
-        d_row, d_col = to_display_xy(d_lon, d_lat, projection)
-        detail = _seafloor_mesh(d_depth, d_row, d_col, d_faces, m_per_unit)
-        # the coarse seafloor without its triangles inside the detail's grid rectangle
-        _, c_i, c_j = coarse_index
-        inside = (c_i > d_i.min()) & (c_i < d_i.max()) & (c_j > d_j.min()) & (c_j < d_j.max())
-        seafloor.data = (coarse[0], coarse[1][~inside[coarse[1]].all(axis=1)], coarse[2])
+        detail_state["busy"] = True
+        result = queue.Queue()
+
+        started = time.time()
+
+        def work():
+            try:
+                with viewer_io._NETCDF_LOCK:
+                    d_lon, d_lat, d_depth, _faces, d_index = viewer_io.build_seafloor_surface(
+                        bounds, max_vertices=DETAIL_CELLS_3D, with_index=True)
+                d_lon, d_lat, d_depth, d_faces, (d_step, d_i, d_j) = viewer_io.seafloor_coast_mesh(
+                    d_lon, d_lat, d_depth, d_index)
+                if d_step >= coarse_index[0]:
+                    result.put(None)
+                    return
+                d_faces = clip_faces(d_lat, d_lon, d_faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)
+                d_row, d_col = to_display_xy(d_lon, d_lat, projection)
+                d_depth, d_row, d_col, d_faces = _skirt(d_depth, d_row, d_col, d_faces, d_i, d_j, coarse_index,
+                                                        coarse[2])
+                result.put((_seafloor_mesh(d_depth, d_row, d_col, d_faces, m_per_unit), d_step, d_i, d_j,
+                            len(d_lon), time.time() - started))
+            except (Exception, SystemExit) as err:
+                result.put(err)
+        threading.Thread(target=work, daemon=True).start()
+
+        def poll():
+            try:
+                r = result.get_nowait()
+            except queue.Empty:
+                QTimer.singleShot(100, poll)
+                return
+            detail_state["busy"] = False
+            if isinstance(r, BaseException):
+                log(f"3D: no seafloor detail here ({r})")
+            elif r is None:
+                if not auto:
+                    log("3D: seafloor detail: the view is too large for more detail, zoom in")
+            elif viewer.dims.ndisplay == 3 and detail_btn.isChecked():
+                _show_detail(bounds, *r)
+            if detail_state["again"]:
+                detail_state["again"] = False
+                detail_timer.start()
+        QTimer.singleShot(100, poll)
+
+    def _show_detail(bounds, detail, d_step, d_i, d_j, n_points, made_s):
+        shown = time.time()
+        _cut_tiles((d_i.min(), d_i.max(), d_j.min(), d_j.max()))
         if detail_layer[0] is None:
             detail_layer[0] = napari.layers.Surface(detail, name="seafloor (detail)", colormap=seafloor.colormap,
                                                     gamma=SEA_DEPTH_GAMMA,
@@ -6137,8 +6289,37 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             _points_on_top()
         else:
             detail_layer[0].data = detail
-        log(f"3D: seafloor detail at {800 * d_step} m: {len(d_lon)} points, "
-            f"{bounds[0]:.2f}-{bounds[1]:.2f}N {bounds[2]:.2f}-{bounds[3]:.2f}E")
+            detail_layer[0].visible = True
+        detail_state["bounds"], detail_state["step"] = bounds, d_step
+        log(f"3D: seafloor detail at {800 * d_step} m: {n_points} points, "
+            f"{bounds[0]:.2f}-{bounds[1]:.2f}N {bounds[2]:.2f}-{bounds[3]:.2f}E, made in {made_s:.2f} s "
+            f"(background), shown in {time.time() - shown:.2f} s")
+    def _cut_tiles(box=None):
+        """the coarse seafloor's tiles without their triangles inside box (i0, i1, j0, j1, the detail's grid
+        rectangle; None: whole), sending again only the ones that change"""
+        _, c_i, c_j = coarse_index
+        for tile in [t for t in seafloor_tiles if t["used"] is not None]:
+            ti, tj = c_i[tile["used"]], c_j[tile["used"]]
+            over = box is not None and ti.max() > box[0] and ti.min() < box[1] and tj.max() > box[2] and tj.min() < box[3]
+            if not over and not tile["cut"]:
+                continue
+            verts, faces, values = tile["data"]
+            if over:
+                inside = (ti > box[0]) & (ti < box[1]) & (tj > box[2]) & (tj < box[3])
+                faces = faces[~inside[faces].all(axis=1)]
+            tile["layer"].data = (verts, faces, values)
+            tile["cut"] = over
+
+    def _detail_off():
+        if detail_layer[0] is not None:
+            detail_layer[0].visible = False
+        _cut_tiles()
+        detail_state["bounds"] = detail_state["step"] = None
+    # by itself 0.8 s after the view stops zooming, moving or tilting
+    detail_timer = QTimer(panel)
+    detail_timer.setSingleShot(True)
+    detail_timer.setInterval(800)
+    detail_timer.timeout.connect(lambda: _seafloor_detail(auto=True))
     add_dock(panel, name="3D", area="left")
 
     def update(t_index):
@@ -6181,6 +6362,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             layer.visible = False
             hidden_vectors.append(layer)
     viewer.layers.events.inserted.connect(_vectors_added)
+    # a land mask or concentration map added in 3D (e.g. OSM's, built then): in the same order, without the depth test
+    viewer.layers.events.inserted.connect(
+        lambda event: QTimer.singleShot(0, lambda: (_terrain_first(), _points_on_top()))
+        if viewer.dims.ndisplay == 3 and isinstance(event.value, napari.layers.Surface)
+        and event.value not in layers and event.value is not detail_layer[0] else None)
 
     def _vectors_off_first(event=None):
         """before napari's own switch: its first 3D draw failed on them ("Last dimension should be 3 not 4")"""
@@ -6193,6 +6379,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     viewer.dims.events.ndisplay.connect(_vectors_off_first, position="first")
     topaz_shown = [True]  # the TOPAZ land layer's visibility in 2D
     land_colormaps = {}  # the land layers' 2D colormaps while in 3D
+    land_heights = {}  # their points' nearest relief heights, for the 3D colours
 
     def _on_ndisplay(event=None):
         on = viewer.dims.ndisplay == 3
@@ -6202,13 +6389,25 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         # after napari has finished its own switch
         QTimer.singleShot(0, lambda: _switch(on))
 
+    flat_blending = {}  # the map's surfaces' own blending while in 3D
+
     def _terrain_first():
-        """the seafloor and land relief drawn first: a concentration map drawn before them hides them (black)
-        under its empty cells, which are transparent but still take the depth"""
-        terrain = [layer for layer in viewer.layers if isinstance(layer, napari.layers.Surface)
-                   and (layer in layers or layer is detail_layer[0])]
-        for k, layer in enumerate(terrain):
+        """the seafloor drawn first; then the map's surfaces (land masks, concentration maps: all at sea level)
+        without the depth test, one over the other in their order as on the map (with it they flicker, at the
+        same height; a concentration map's empty cells hid what was under them); then the land relief, over
+        them by the depth test (they leave none): nothing below sea level is in front of them"""
+        surfaces = [layer for layer in viewer.layers if isinstance(layer, napari.layers.Surface)]
+        terrain = [layer for layer in surfaces if layer in layers or layer is detail_layer[0]]
+        sea = [layer for layer in terrain if layer.name.startswith("seafloor")]
+        for k, layer in enumerate(sea):
             viewer.layers.move(viewer.layers.index(layer), k)
+        flat = [layer for layer in surfaces if layer not in terrain and np.asarray(layer.data[0]).shape[1] == 2]
+        for layer in flat:
+            flat_blending.setdefault(layer, layer.blending)
+            layer.blending = "translucent_no_depth"
+        if flat:
+            for layer in [layer for layer in terrain if layer not in sea]:
+                viewer.layers.move(viewer.layers.index(layer), max(viewer.layers.index(f) for f in flat) + 1)
 
     def _points_on_top():
         """particles 3D drawn last, their faint copy (without the depth test) after them"""
@@ -6252,6 +6451,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                 _terrain_first()
                 _points_on_top()
                 log(f"3D: switch, layers ordered at {time.time() - t_switch:.1f} s")
+            else:
+                for layer, blending in flat_blending.items():
+                    if layer in viewer.layers:
+                        layer.blending = blending
+                flat_blending.clear()
             # concentration maps stay as in 2D, in the surface plane (the particles 3D are drawn over them)
             if on:
                 late = [layer for layer in viewer.layers if layer.visible
@@ -6272,17 +6476,30 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                     topaz_land.visible = False
                 else:
                     topaz_land.visible = topaz_shown[0]
-            # the other flat land in the relief's sand colour in 3D, its own in 2D
+            # the other flat land in the relief's colours in 3D (its nearest point's), its own in 2D
             for layer in [layer for layer in viewer.layers if isinstance(layer, napari.layers.Surface)
                           and layer.name.startswith("land (") and layer.name != "land (TOPAZ5 beyond Norkyst)"]:
                 if on and layer.name not in land_colormaps:
-                    land_colormaps[layer.name] = (layer.colormap, layer.shading)
-                    layer.colormap = NapariColormap([LAND_3D_COLORS[0], LAND_3D_COLORS[0]], name="sand")
+                    land_colormaps[layer.name] = (layer.colormap, layer.shading, tuple(layer.contrast_limits),
+                                                  layer.vertex_values)
+                    if relief is not None:  # each point the colour of the relief's nearest point
+                        if layer.name not in land_heights:
+                            from scipy.spatial import cKDTree
+                            r_verts = np.asarray(relief.data[0])
+                            _, near = cKDTree(r_verts[:, 1:3]).query(np.asarray(layer.data[0])[:, -2:])
+                            land_heights[layer.name] = np.asarray(relief.data[2], dtype=np.float32)[near]
+                        layer.vertex_values = land_heights[layer.name]
+                        layer.colormap, layer.contrast_limits = relief.colormap, tuple(relief.contrast_limits)
+                    else:
+                        layer.colormap = NapariColormap([LAND_3D_COLORS[0], LAND_3D_COLORS[0]], name="sand")
                     layer.shading = "smooth"  # lit as the relief, or it shows lighter next to its flat parts
                 elif not on and layer.name in land_colormaps:
-                    layer.colormap, layer.shading = land_colormaps.pop(layer.name)
+                    layer.colormap, layer.shading, limits, values = land_colormaps.pop(layer.name)
+                    layer.vertex_values = values
+                    layer.contrast_limits = limits
             log(f"3D: switch, land recoloured at {time.time() - t_switch:.1f} s")
             cam.mouse_pan = not on  # 3D: dragging is the turntable above
+            cam.mouse_zoom = not on  # 3D: the wheel is _zoom_to_pointer
             _restore_view()
             QTimer.singleShot(100, _restore_view)  # again after the first draw, which can move it
             log(f"3D: particles 3D has {len(points3d.data)} particles, particles {len(points_layer.data)}")
@@ -6315,7 +6532,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     # Drag pans, as on the map (and in Google Earth); Shift+, Ctrl+ or right-drag is a turntable
     # instead of napari's free (arcball) rotation, which tips the sea surface when dragged near the
     # panel's edge: a horizontal drag turns around the vertical, a vertical drag tilts (up: towards a
-    # side view, down: back to straight down); the Up/Down keys tilt too; the wheel zooms as before.
+    # side view, down: back to straight down); the Up/Down keys tilt too; the wheel zooms towards the pointer.
     def _view_angles():
         """(azimuth, elevation from straight down) in degrees, of the current view"""
         v = np.asarray(cam.view_direction, dtype=float)
@@ -6345,20 +6562,45 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             if turn:
                 _set_view_angles(az0 - 0.3 * dx, el0 - 0.3 * dy)
             else:  # over the ground, not along the screen: tilted, screen-up also points into the depth
-                right = np.cross(v, u)
-                right[0] = 0.0
-                forward = np.array([0.0, u[1], u[2]])  # the up direction's horizontal part
-                tilt = max(float(np.hypot(u[1], u[2])), 0.2)  # cos of the tilt: the ground foreshortened
-                right /= max(float(np.linalg.norm(right)), 1e-9)
-                forward /= max(float(np.linalg.norm(forward)), 1e-9)
-                cam.center = tuple(center0 - (dx * right - dy / tilt * forward) / cam.zoom)
+                cam.center = tuple(center0 - _ground_offset(v, u, dx, dy) / cam.zoom)
             yield
     viewer.mouse_drag_callbacks.append(_turntable)
+
+    def _ground_offset(v, u, dx, dy):
+        """the ground's offset (world, at zoom 1) under a screen offset of dx, dy pixels from the centre"""
+        right = np.cross(v, u)
+        right[0] = 0.0
+        forward = np.array([0.0, u[1], u[2]])  # the up direction's horizontal part
+        tilt = max(float(np.hypot(u[1], u[2])), 0.2)  # cos of the tilt: the ground foreshortened
+        right /= max(float(np.linalg.norm(right)), 1e-9)
+        forward /= max(float(np.linalg.norm(forward)), 1e-9)
+        return dx * right - dy / tilt * forward
+
+    def _zoom_to_pointer(viewer_, event):
+        """3D: the wheel zooms towards the ground under the mouse pointer, as the map does"""
+        if viewer.dims.ndisplay != 3:
+            return
+        height, width = viewer.window._qt_viewer.canvas.size  # napari: (height, width)
+        dx, dy = np.asarray(event.pos, dtype=float) - 0.5 * np.array([width, height])
+        factor = 1.15 ** float(np.asarray(event.delta, dtype=float)[-1])
+        center = np.asarray(cam.center, dtype=float)
+        under = center + _ground_offset(np.asarray(cam.view_direction, dtype=float),
+                                        np.asarray(cam.up_direction, dtype=float), dx, dy) / cam.zoom
+        cam.zoom = cam.zoom * factor
+        cam.center = tuple(under + (center - under) / factor)
+        event.handled = True
+    viewer.mouse_wheel_callbacks.append(_zoom_to_pointer)
 
     def _keep_napari_drag_off(event=None):  # napari turns it back on with the selected layer: it would rotate too
         if viewer.dims.ndisplay == 3 and cam.mouse_pan:
             cam.mouse_pan = False
+        if viewer.dims.ndisplay == 3 and cam.mouse_zoom:  # the wheel: _zoom_to_pointer
+            cam.mouse_zoom = False
     cam.events.mouse_pan.connect(_keep_napari_drag_off)
+    cam.events.mouse_zoom.connect(_keep_napari_drag_off)
+    for ev in (cam.events.zoom, cam.events.center, cam.events.angles):
+        ev.connect(lambda event=None: detail_timer.start()
+                   if viewer.dims.ndisplay == 3 and detail_btn.isChecked() else None)
 
     # Up/Down tilt (held: keep tilting), wherever the focus is but in widgets that use them
     from qtpy.QtWidgets import QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QPlainTextEdit, QTextEdit
@@ -6839,14 +7081,35 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             keep &= viewer_io.value_filter_mask(frames.extra[var][rows, t_index], items)
         return rows[keep]
 
+    def _band_points():
+        """(distance along, seafloor depth, area) of points on a regular grid (at most ~40000) over the band,
+        in m; for the water volume of the concentration cells"""
+        geom, half = state["geom"], state["width"] / 2
+        key = (id(geom), half)
+        if state.get("band_points") is not None and state["band_points"][0] == key:
+            return state["band_points"][1]
+        lo, hi = geom["xy"].min(axis=0) - half, geom["xy"].max(axis=0) + half
+        # at most ~1M grid points in the box around the band (a narrow band: ~0.1 GB, 1 s)
+        step = max(np.sqrt(geom["cum"][-1] * 2 * half / 40_000), np.sqrt(np.prod(hi - lo) / 1e6), 50.0)
+        px, py = (a.ravel() for a in np.meshgrid(np.arange(lo[0], hi[0], step) + step / 2,
+                                                  np.arange(lo[1], hi[1], step) + step / 2))
+        along, across = _along(geom, px, py)
+        inside = np.isfinite(along) & (across <= half)
+        p_lon, p_lat = geom["to_m"].transform(px[inside], py[inside], direction="INVERSE")
+        floor = (np.nan_to_num(viewer_io.seafloor_depth_at(p_lon, p_lat, seafloor_beyond)) if inside.any()
+                 else np.empty(0))
+        out = (along[inside], floor, np.full(int(inside.sum()), step * step))
+        state["band_points"] = (key, out)
+        return out
+
     def _conc_section(t_index):
         """(distance edges km, depth edges m, water concentration (depth, distance)), weight per m3 of water;
         the mean over the period of t_index with a period mean chosen"""
         geom = state["geom"]
         length = geom["cum"][-1]
         x_edges = np.linspace(0.0, length, cells["along"] + 1)
-        floor = np.interp(0.5 * (x_edges[:-1] + x_edges[1:]), geom["s"], np.nan_to_num(geom["seafloor"]))
-        deep = max(float(floor.max()), 1.0)
+        p_along, p_floor, p_area = _band_points()
+        deep = max(float(p_floor.max()) if len(p_floor) else 0.0, 1.0)
         z_edges = np.linspace(0.0, deep, cells["depth"] + 1)
         if conc_box.currentIndex() > 0:
             period = periods[conc_box.currentIndex() - 1]
@@ -6902,9 +7165,12 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             if h is not None:
                 mass += h
         mass /= max(len(t_list), 1)
-        # water volume of each cell: band width x cell length x the part of the layer above the seafloor
-        water_thick = np.clip(floor[None, :] - z_edges[:-1, None], 0.0, np.diff(z_edges)[:, None])
-        volume = state["width"] * np.diff(x_edges)[None, :] * water_thick
+        # water volume of each cell: over the band's points in its stretch, the part of the layer above
+        # each one's seafloor (none on land)
+        ix = np.clip(np.searchsorted(x_edges, p_along, side="right") - 1, 0, len(x_edges) - 2)
+        volume = np.array([np.bincount(ix, weights=p_area * np.clip(p_floor - z0, 0.0, z1 - z0),
+                                       minlength=len(x_edges) - 1)
+                           for z0, z1 in zip(z_edges[:-1], z_edges[1:])])
         with np.errstate(divide="ignore", invalid="ignore"):
             conc = np.where(volume > 0, mass / volume, np.nan)
         out = (x_edges / 1000, z_edges, conc, label)
@@ -6957,7 +7223,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             if top > 0:
                 top = state["conc_top"]
                 mesh = ax.pcolormesh(x_km, z_edges, np.where(conc > 0, conc, np.nan), cmap="YlOrRd",
-                                     norm=LogNorm(vmin=top / 1e4, vmax=top), zorder=1)
+                                     norm=LogNorm(vmin=top / 1e4, vmax=top), zorder=1.5)
                 figure.colorbar(mesh, ax=ax, label=f"{WATER_CONCENTRATION_UNITS} ({label})", pad=0.01)
             else:
                 title.append(f"no water concentration ({label})")
@@ -6990,9 +7256,18 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             title.append(f"{n_shown} particles")
         s_km, floor = geom["s"] / 1000, geom["seafloor"]
         deep = float(np.nanmax(floor)) if np.isfinite(floor).any() else 0.0
-        bottom = max(deep, float(ax.get_ylim()[1]) if n_shown else 0.0, 10.0) * 1.05
+        # from the seafloor only (the deepest in the band, as the concentration cells), not the particles:
+        # the depth axis stays put while they move
+        band_along, band_floor = _band_points()[:2]
+        bottom = max(deep, float(band_floor.max()) if len(band_floor) else 0.0, 10.0) * 1.05
         if np.isfinite(floor).any():
-            ax.fill_between(s_km, np.nan_to_num(floor, nan=0.0), bottom, color="0.55", zorder=2, linewidth=0)
+            # dark: below the deepest water across the band (no concentration cell there); light: the band
+            # deeper than under the line (cells there over it)
+            floor = np.nan_to_num(floor, nan=0.0)
+            deepest = floor.copy()
+            np.maximum.at(deepest, np.clip(np.searchsorted(geom["s"], band_along), 0, len(floor) - 1), band_floor)
+            ax.fill_between(s_km, floor, deepest, color="0.82", zorder=1, linewidth=0)
+            ax.fill_between(s_km, deepest, bottom, color="0.55", zorder=2, linewidth=0)
         for c in np.linspace(0.0, geom["cum"][-1] / 1000, cells["along"] + 1)[1:-1]:  # the cells along
             ax.axvline(c, color="0.7", linestyle=":", linewidth=0.8)
         bends = geom["cum"][1:-1] / 1000
@@ -7107,7 +7382,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         length); apart: moved down and right off any transect at the same place (a paste)"""
         row, col = to_display_xy(coords[:, 0], coords[:, 1], projection)
         v = np.column_stack([row, col])
-        step = 20.0 / max(viewer.camera.zoom, 1e-12)  # 20 pixels
+        step = 20.0 / max(_camera(viewer).zoom, 1e-12)  # 20 pixels
         while apart and any(len(w) == len(v) and np.allclose(np.asarray(w)[:, -2:], v, atol=step / 4)
                             for w in line_layer.data):
             v = v + step
@@ -7188,7 +7463,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         """distance (screen pixels) of display position pos from the line through display points v"""
         a, d = v[:-1], np.diff(v, axis=0)
         t = np.clip(((pos - a) * d).sum(axis=1) / np.maximum((d * d).sum(axis=1), 1e-30), 0.0, 1.0)
-        return float(np.min(np.hypot(*(a + t[:, None] * d - pos).T))) * viewer.camera.zoom
+        return float(np.min(np.hypot(*(a + t[:, None] * d - pos).T))) * _camera(viewer).zoom
 
     def _grab(event):
         """('end0'/'end1', None) with the pointer on an end of the selected transect, ('width', None) on its
@@ -7202,10 +7477,10 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         sel, geom = state["sel"], state["geom"]
         if sel is not None and geom is not None:
             ends = np.asarray(line_layer.data[sel], dtype=float)[[0, -1], -2:]
-            in_px = np.hypot(*(ends - pos).T) * viewer.camera.zoom
+            in_px = np.hypot(*(ends - pos).T) * _camera(viewer).zoom
             if in_px.min() < 8:
                 return f"end{int(np.argmin(in_px))}", None
-            near = pos + [0.0, 6.0 / max(viewer.camera.zoom, 1e-12)]  # 6 pixels to the right
+            near = pos + [0.0, 6.0 / max(_camera(viewer).zoom, 1e-12)]  # 6 pixels to the right
             lon, lat = from_display_xy([pos[0], near[0]], [pos[1], near[1]], projection)
             x, y = geom["to_m"].transform(lon, lat)
             tol = float(np.hypot(x[1] - x[0], y[1] - y[0]))
@@ -7266,8 +7541,8 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         start = np.asarray(event.position, dtype=float)[displayed]
         line0 = np.asarray(line_layer.data[state["sel"]], dtype=float)
         band0 = [np.asarray(b, dtype=float) for b in band_layer.data]
-        pan = viewer.camera.mouse_pan
-        viewer.camera.mouse_pan = False
+        pan = _camera(viewer).mouse_pan
+        _camera(viewer).mouse_pan = False
         try:
             yield
             while event.type == "mouse_move":
@@ -7297,7 +7572,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
                             _draw_band()
                 yield
         finally:
-            viewer.camera.mouse_pan = pan
+            _camera(viewer).mouse_pan = pan
         if kind == "width":
             _on_width(state["width"] / 1000)
 
