@@ -1521,7 +1521,8 @@ def parse_args():
                         "(see --neighbor-radius). --grid norkyst only.")
     p.add_argument("--projection", default="auto",
                    help="Display canvas coordinate system. Default 'auto': equal-area "
-                        "(Lambert azimuthal) centred on the particles, north up there. "
+                        "(Lambert azimuthal) centred on the particles, north up there; Equal Earth "
+                        "when they span more than 180 degrees of longitude. "
                         "'latlon' for plain degree rescaling (plate-carree-like); "
                         "'EPSG:3575' was the default before (polar, centred on 10E). Any other "
                         "value is passed straight to pyproj.CRS.from_user_input -- "
@@ -7901,8 +7902,13 @@ def main():
         lon_v, lat_v = viewer_io.flat_values(frames.lon), viewer_io.flat_values(frames.lat)
         lon_c = 0.5 * (float(np.nanmin(lon_v)) + float(np.nanmax(lon_v)))
         lat_c = 0.5 * (float(np.nanmin(lat_v)) + float(np.nanmax(lat_v)))
-        projection = Projection(f"+proj=laea +lat_0={lat_c:.1f} +lon_0={lon_c:.1f} +datum=WGS84 +units=m +no_defs")
-        log(f"Display projection: auto, equal-area centred on {lat_c:.1f}N {lon_c:.1f}E (scale={projection.scale})")
+        if float(np.nanmax(lon_v)) - float(np.nanmin(lon_v)) > 180:
+            # global: Equal Earth with its seam on the dateline, where the land polygons are split too
+            projection = Projection("+proj=eqearth +lon_0=0 +datum=WGS84 +units=m +no_defs")
+            log(f"Display projection: auto, Equal Earth for particles all round the globe (scale={projection.scale})")
+        else:
+            projection = Projection(f"+proj=laea +lat_0={lat_c:.1f} +lon_0={lon_c:.1f} +datum=WGS84 +units=m +no_defs")
+            log(f"Display projection: auto, equal-area centred on {lat_c:.1f}N {lon_c:.1f}E (scale={projection.scale})")
     log("Projecting the particle positions...", show=True)
     log(f"Pre-transforming particle positions for display (projection={projection.name})...")
     # kept when they take at most a quarter of the free memory, else converted when shown (~4 ms per
