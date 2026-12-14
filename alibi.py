@@ -1472,7 +1472,7 @@ def parse_args():
                         "once this flag adds the layer).")
     p.add_argument("--3d", dest="three_d", type=float, nargs="?", const=0.0, default=None, metavar="EXAG",
                    help="3D view (napari's 2D/3D button): particles at their depth over the seafloor "
-                        "(Norkyst's, else ETOPO1's), depth exaggerated EXAG times (default 5; adjustable in the "
+                        "(Norkyst's, else ETOPO1's), depth exaggerated EXAG times (default 30; adjustable in the "
                         "3D panel). Clicks, "
                         "drawing and the other layers stay as in 2D, in the surface plane. Without "
                         "--3d, it is built at the first press of napari's 2D/3D button instead of at start.")
@@ -2530,7 +2530,7 @@ class ViewControl(QWidget):
             "Particles": "Show or hide the particles on the map",
             "3D": "Switch between the map and the 3D view: particles at their depth over the seafloor "
                   "(as napari's 2D/3D button). In 3D, drag pans; Shift+, Ctrl+ or right-drag turns and tilts; "
-                  "Up/Down tilt",
+                  "Up/Down tilt. A run all round the globe shows a globe instead: drag rotates, the wheel zooms",
             "Trajectories": "The paths of the filtered particles (Filter panel), at most the number below",
             "Transect": "The Transect panel: particles and concentration along a line drawn on the map",
             "Inspector": "The Particle inspector: a clicked particle's variables over time",
@@ -2543,6 +2543,7 @@ class ViewControl(QWidget):
         grid = QGridLayout()
         grid.setHorizontalSpacing(4)
         self.buttons = {}
+        self.size_changed = None  # called with the factor for the particles' size
         for row, names in enumerate(self.ROWS):
             for col, name in enumerate(names):
                 btn = QPushButton(name)
@@ -2550,8 +2551,24 @@ class ViewControl(QWidget):
                 btn.setEnabled(False)  # until bound
                 btn.setToolTip(self.TIPS[name])
                 btn.setMinimumWidth(0)
-                grid.addWidget(btn, row, col)
                 self.buttons[name] = btn
+                if name != "Particles":
+                    grid.addWidget(btn, row, col)
+                    continue
+                # [·] Particles [●]: smaller and larger particles, without napari's layer controls
+                cell = QHBoxLayout()
+                cell.setSpacing(2)
+                for text, factor, tip in (("·", 1 / 1.25, "Smaller particles"), (None, None, None),
+                                          ("●", 1.25, "Larger particles")):
+                    if text is None:
+                        cell.addWidget(btn, 1)
+                        continue
+                    step = QPushButton(text)
+                    step.setFixedWidth(20)
+                    step.setToolTip(tip)
+                    step.clicked.connect(lambda _=False, f=factor: self.size_changed and self.size_changed(f))
+                    cell.addWidget(step)
+                grid.addLayout(cell, row, col)
         self.max_changed = None  # called when the maximum below has changed
         # max [-] 5000 [+] under the Trajectories button
         self.max_paths = _StepBox(5000, step="log", fast=None, lo=1, hi=1_000_000,
@@ -2570,7 +2587,7 @@ class ViewControl(QWidget):
         grid.addWidget(self.max_particles, len(self.ROWS), self.ROWS[-1].index("Particles"))
         # columns of equal width
         width = max([self.max_paths.minimumSizeHint().width(), self.max_particles.minimumSizeHint().width()]
-                    + [b.sizeHint().width() for b in self.buttons.values()])
+                    + [b.sizeHint().width() + (44 if n == "Particles" else 0) for n, b in self.buttons.items()])
         for c in range(len(self.ROWS[0])):
             grid.setColumnStretch(c, 1)
             grid.setColumnMinimumWidth(c, width)
@@ -4320,6 +4337,8 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         _update_path_style()
 
     def _update_path_style():
+        if velocity_arrow_layer is not None:  # as thick as the trajectory, with the particle size
+            velocity_arrow_layer.edge_width = points_layer.current_size * _zoom_size_scale() * 0.25
         if len(path_layer.data) > 0:
             base_width = points_layer.current_size * _zoom_size_scale() * 0.25
             if state["focus_mode"] == "group" and len(state["selected_rows"]) > 0:
@@ -5863,7 +5882,7 @@ def _land_skirt(height, row, col, faces, coast_m=1.5, slope=None):
     return (np.concatenate([height, np.zeros(len(ends), dtype=np.asarray(height).dtype)]),
             np.concatenate([row, row[ends]]), np.concatenate([col, col[ends]]),
             np.concatenate([faces, wall]).astype(faces.dtype))
-DEFAULT_EXAGGERATION_3D = 5.0
+DEFAULT_EXAGGERATION_3D = 30.0
 
 
 def _seafloor_tiles(mesh, index, n=4):
@@ -6199,8 +6218,10 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     detail_btn.setToolTip("On: the seafloor in view at Norkyst's full resolution (800 m), made again when the view "
                           "stops moving, zoomed in enough (GNOME Shell on Wayland has crashed while zooming with "
                           "it, and without alibi too: switch it off if it happens again). Off: the coarse one")
-    detail_btn.setEnabled(sea_grid is not None and coarse_index[0] > 1)
-    if sea_grid is not None and coarse_index[0] == 1:
+    # at 800 m too when the coarse one is the smooth grid, not the coast mesh (whose i/j are fractions)
+    coarse_is_coast = coarse_index is not None and bool(np.any(np.mod(coarse_index[1], 1) != 0))
+    detail_btn.setEnabled(sea_grid is not None and (coarse_index[0] > 1 or not coarse_is_coast))
+    if sea_grid is not None and coarse_index[0] == 1 and coarse_is_coast:
         detail_btn.setToolTip("The seafloor is already at Norkyst's full resolution (800 m)")
     detail_btn.setChecked(False)  # GNOME Shell (Wayland) crashed the second a detail was shown, 3 times
     detail_btn.toggled.connect(lambda on: _seafloor_detail() if on else _detail_off())
@@ -6244,7 +6265,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                         bounds, max_vertices=DETAIL_CELLS_3D, with_index=True)
                 d_lon, d_lat, d_depth, d_faces, (d_step, d_i, d_j) = viewer_io.seafloor_coast_mesh(
                     d_lon, d_lat, d_depth, d_index)
-                if d_step >= coarse_index[0]:
+                if d_step > coarse_index[0] or (d_step == coarse_index[0] and coarse_is_coast):
                     result.put(None)
                     return
                 d_faces = clip_faces(d_lat, d_lon, d_faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)
@@ -6285,7 +6306,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                                                     contrast_limits=tuple(seafloor.contrast_limits),
                                                     shading="smooth", scale=seafloor.scale)
             layers.append(detail_layer[0])
+            active = viewer.layers.selection.active
             viewer.add_layer(detail_layer[0])
+            # an added layer becomes the active one: clicks then miss the particles, and napari's hover
+            # readout on a surface whose mesh is being replaced fails (IndexError in _get_value_3d)
+            viewer.layers.selection.active = active
             _terrain_first()
             _points_on_top()
         else:
@@ -6659,6 +6684,233 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     update.set_paths = set_paths
     update.set_tracks = set_tracks
     update.points3d = points3d
+    return update
+
+
+GLOBE_STEP_DEG = 0.25  # the globe's land/sea cells
+GLOBE_EXAGGERATION = 50.0  # depth on the globe: the ocean is 4 km deep on a 6371 km sphere
+EARTH_RADIUS_M = 6_371_000.0
+GLOBE_SEA_RGBA = [0.16, 0.36, 0.58, 1.0]
+
+
+def globe_mesh(step=GLOBE_STEP_DEG):
+    """a lon/lat sphere mesh for the globe: (lon, lat, land (bool), faces), faces counter-clockwise seen from
+    outside (east x north = up); no napari, safe off the GUI thread"""
+    lat = np.arange(-90.0, 90.0 + step / 2, step)
+    lon = np.arange(-180.0, 180.0 + step / 2, step)
+    lon2, lat2 = np.meshgrid(lon, lat)
+    land = viewer_io.roaring_landmask().contains_many(lon2.ravel().astype(float), lat2.ravel().astype(float))
+    ny, nx = lat2.shape
+    a = (np.arange(ny - 1)[:, None] * nx + np.arange(nx - 1)[None, :]).ravel()
+    faces = np.concatenate([np.column_stack([a, a + 1, a + nx + 1]), np.column_stack([a, a + nx + 1, a + nx])])
+    return lon2.ravel(), lat2.ravel(), np.asarray(land, dtype=bool), faces.astype(np.int32)
+
+
+def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get_current_t_index,
+                 fixed_pixel_size, add_dock, redraw, view=None, on_switched=None, particles_wanted=lambda: True,
+                 depth_tint=None):
+    """the 3D view of a global run: the particles on a globe at their depth (exaggerated), over a land/sea
+    sphere whose sea is pulled down to the depth most particles stay above; drag rotates (napari's own
+    3D camera), the wheel zooms. Same interface as _setup_3d: update(t_index), .points3d, .set_paths,
+    .set_tracks (trajectories are not drawn on the globe yet)."""
+    unit_m = 1 / COORD_SCALE_METERS  # display units as the map's: one per 100 m
+    r_disp = EARTH_RADIUS_M / unit_m
+    cam = _camera(viewer)
+    # napari >= 0.5: the axes' screen directions; pinned so the globe is never mirrored. Without it (older
+    # napari, left-handed) the first axis is flipped instead
+    flip = 1.0
+    if hasattr(cam, "orientation"):
+        cam.orientation = ("towards", "down", "right")
+    else:
+        flip = -1.0
+    log(f"Globe: camera orientation {getattr(cam, 'orientation', 'unset, first axis flipped')}")
+
+    def xyz(lon, lat, depth_m):
+        """display (d0, d1, d2) of lon/lat at depth_m (positive down, exaggerated): Earth's x (towards 0E
+        0N), north up (-d1) and east to the right when lon 0 faces the viewer"""
+        r = r_disp * (1.0 - exag_now[0] * np.asarray(depth_m, dtype=float) / EARTH_RADIUS_M)
+        la, lo = np.radians(lat), np.radians(lon)
+        x, y, z = r * np.cos(la) * np.cos(lo), r * np.cos(la) * np.sin(lo), r * np.sin(la)
+        return np.column_stack([flip * x, -z, y])
+
+    g_lon, g_lat, g_land, g_faces = mesh
+    if flip < 0:  # mirrored axes: the faces' outside turns with them
+        g_faces = g_faces[:, ::-1]
+    z_all = frames.extra["z"] if "z" in frames.extra else None
+    depth_tint = depth_tint if depth_tint is not None else {"on": True}
+    if depth_tint.get("depth") is None and z_all is not None:
+        depth_tint["depth"] = depth_tint_depth(z_all)
+    # the sea's floor: under the depth most particles stay above, so they show over it
+    sea_m = max(float(depth_tint.get("depth") or 100.0), 100.0)
+    exag_now = [args.three_d or GLOBE_EXAGGERATION]
+    sphere = napari.layers.Surface((np.zeros((len(g_lon), 3)), g_faces, g_land.astype(np.float32)),
+                                   name="globe", shading="smooth", contrast_limits=(0, 1),
+                                   colormap=NapariColormap([GLOBE_SEA_RGBA, LAND_3D_COLORS[0]], name="globe"))
+    points3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
+                                    face_color="yellow", border_width=0, blending="translucent")
+    layers = [sphere, points3d]
+
+    def _put_sphere():
+        sphere.data = (xyz(g_lon, g_lat, np.where(g_land, 0.0, sea_m)), g_faces, g_land.astype(np.float32))
+
+    def update(t_index):
+        rows = np.asarray(get_current_rows())
+        if not shown[0] or len(rows) != len(points_layer.data):
+            return
+        if len(rows):
+            lon = np.asarray(frames.lon[rows, t_index], dtype=float)
+            lat = np.asarray(frames.lat[rows, t_index], dtype=float)
+            z = (np.nan_to_num(np.asarray(z_all[rows, t_index], dtype=float)) if z_all is not None
+                 else np.zeros(len(rows)))
+            data = xyz(lon, lat, -z)
+            face = np.array(points_layer.face_color, dtype=float)
+            if depth_tint["on"] and depth_tint.get("depth"):
+                face = depth_tinted(face, z, depth_tint["depth"])
+        else:
+            data = np.empty((0, 3))
+        ev = points3d.events
+        with contextlib.ExitStack() as stack:
+            for name in ("data", "size", "face_color"):
+                if hasattr(ev, name):
+                    stack.enter_context(getattr(ev, name).blocker())
+            points3d.data = data
+            if len(data):
+                points3d.size = np.asarray(points_layer.size)
+                points3d.face_color = face
+        points3d.refresh()
+
+    panel = QWidget()
+    row_layout = QHBoxLayout(panel)
+    row_layout.addWidget(QLabel("depth exaggeration"))
+
+    def _scale(value):
+        exag_now[0] = value
+        _put_sphere()
+        update(get_current_t_index())
+    row_layout.addWidget(_StepBox(exag_now[0], step="log", fast=None, lo=1, hi=100_000, on_change=_scale,
+                                  tooltip="Depth drawn this many times deeper than the Earth's own scale"))
+    tint = QCheckBox("depth tint")
+    tint.setChecked(depth_tint["on"])
+
+    def _tint_toggled(on):
+        depth_tint["on"] = on
+        redraw()
+        if depth_tint.get("changed"):
+            depth_tint["changed"]()
+    tint.toggled.connect(_tint_toggled)
+    row_layout.addWidget(tint)
+    north_btn = QPushButton("North up")
+    north_btn.setToolTip("Turn the globe so north points up, looking at the same place")
+    row_layout.addWidget(north_btn)
+    add_dock(panel, name="Globe", area="left")
+
+    def _look_at(direction):
+        """the camera towards the globe's centre from direction (display coordinates), north up"""
+        v = -np.asarray(direction, dtype=float)
+        v /= max(float(np.linalg.norm(v)), 1e-9)
+        north = np.array([0.0, -1.0, 0.0])
+        up = north - float(north @ v) * v
+        if np.linalg.norm(up) < 1e-6:  # looking at a pole
+            up = np.array([0.0, 0.0, 1.0])
+        cam.set_view_direction(tuple(v), tuple(up / np.linalg.norm(up)))
+
+    north_btn.clicked.connect(lambda: _look_at(-np.asarray(cam.view_direction, dtype=float)))
+
+    def _fit():
+        height, width = viewer.window._qt_viewer.canvas.size  # napari: (height, width)
+        cam.center = (0.0, 0.0, 0.0)
+        cam.zoom = 0.42 * min(height, width) / r_disp
+
+    hidden = []  # the map's visible layers, hidden while the globe shows
+    left_view = [view]
+    globe_view = [None]  # (view direction, up direction, zoom) when last left
+    shown = [False]
+
+    def _before_switch(event=None):
+        """before napari's own switch (it fails to draw a Vectors layer in 3D): the map's layers off"""
+        if viewer.dims.ndisplay == 3 and not shown[0]:
+            if cam.center is not None and len(cam.center) == 2:
+                left_view[0] = (tuple(cam.center), cam.zoom)
+            for layer in viewer.layers:
+                if layer.visible and layer not in layers:
+                    layer.visible = False
+                    hidden.append(layer)
+        elif viewer.dims.ndisplay == 2 and shown[0]:
+            globe_view[0] = (tuple(cam.view_direction), tuple(cam.up_direction), cam.zoom)
+    viewer.dims.events.ndisplay.connect(_before_switch, position="first")
+
+    def _added(event):  # a layer added while the globe shows (e.g. a concentration map): on the map only
+        layer = event.value
+        if viewer.dims.ndisplay == 3 and layer not in layers and layer.visible:
+            layer.visible = False
+            hidden.append(layer)
+    viewer.layers.events.inserted.connect(_added)
+
+    def _switch(on):
+        if on != (viewer.dims.ndisplay == 3) or on == shown[0]:
+            return
+        shown[0] = on
+        try:
+            for layer in layers:  # added once, then only hidden: removing 3D layers crashed napari
+                layer.visible = on and (layer is not points3d or particles_wanted())
+                if on and layer not in viewer.layers:
+                    viewer.add_layer(layer)
+                    if layer is points3d:
+                        fixed_pixel_size(layer)
+            points_layer.visible = not on
+            if on:
+                if viewer.layers.selection.active is points_layer:
+                    viewer.layers.selection.active = points3d
+                cam.mouse_pan = cam.mouse_zoom = True  # napari's own: drag rotates, the wheel zooms
+                _fit()
+                if globe_view[0] is None:  # first time: looking at the particles' middle
+                    rows = np.asarray(get_current_rows())
+                    t = get_current_t_index()
+                    if len(rows):
+                        p = xyz(np.asarray(frames.lon[rows, t], dtype=float),
+                                np.asarray(frames.lat[rows, t], dtype=float), np.zeros(len(rows)))
+                        p = p[np.isfinite(p).all(axis=1)]
+                    _look_at(p.mean(axis=0) if len(rows) and len(p) and np.linalg.norm(p.mean(axis=0)) > 1
+                             else xyz([10.0], [50.0], [0.0])[0])
+                else:
+                    v, u, zoom = globe_view[0]
+                    cam.set_view_direction(v, u)
+                    cam.zoom = zoom
+            else:
+                if viewer.layers.selection.active is points3d:
+                    viewer.layers.selection.active = points_layer
+                for layer in hidden:
+                    if layer in viewer.layers:
+                        layer.visible = True
+                hidden.clear()
+                if left_view[0] is not None:
+                    cam.center, cam.zoom = left_view[0]
+            viewer.window._qt_viewer.dims.setVisible(False)  # no slider for the globe's axes
+            redraw()
+            log(f"Globe: {'shown' if on else 'back to the map'}, {len(points3d.data)} particles")
+        except Exception:
+            import traceback
+            log(f"Globe: switching failed:\n{traceback.format_exc()}")
+        if on_switched is not None:
+            on_switched()
+
+    def _on_ndisplay(event=None):
+        on = viewer.dims.ndisplay == 3
+        if on != shown[0]:
+            QTimer.singleShot(0, lambda: _switch(on))  # after napari has finished its own switch
+    viewer.dims.events.connect(_on_ndisplay)
+    points3d.events.visible.connect(
+        lambda event=None: setattr(points3d, "visible", False) if points3d.visible and viewer.dims.ndisplay != 3
+        else None)
+    points_layer.events.face_color.connect(lambda event=None: update(get_current_t_index()))
+    _put_sphere()
+    log(f"Globe: {len(g_lon)} points, {len(g_faces)} faces, sea floor drawn at {sea_m:.0f} m, "
+        f"depth exaggeration {exag_now[0]:g}")
+    _before_switch()  # built during the first switch: the map's layers off before napari draws
+    _on_ndisplay()
+    update.points3d = points3d
+    update.set_paths = lambda *a, **k: None
+    update.set_tracks = lambda *a, **k: None
     return update
 
 
@@ -8830,7 +9082,7 @@ def main():
     # and no run has x_sea_water_velocity/y_sea_water_velocity saved yet
     # either way at the time this was written.
     velocity_arrow_layer = list_when_used(viewer, napari.layers.Vectors(
-        np.empty((0, 2, 2)), name="particle velocity", edge_color="cyan", edge_width=2.0,
+        np.empty((0, 2, 2)), name="particle velocity", edge_color="magenta", edge_width=2.0,
         vector_style="arrow",
     ))
     _has_velocity_vars = "x_sea_water_velocity" in ds.variables and "y_sea_water_velocity" in ds.variables
@@ -9209,6 +9461,8 @@ def main():
                 hover_add(layer, {"water": WATER_CONCENTRATION_UNITS,
                                   "sediment": SEDIMENT_CONCENTRATION_UNITS}.get(key, _total_mass_units))
             _apply_land(result, target)
+            if viewer.dims.ndisplay == 2:  # the layers just added took the active one: clicks no longer picked particles
+                viewer.layers.selection.active = points_layer
 
         def _show_conc_set(target):
             """target's layers shown, the other set's hidden"""
@@ -9616,13 +9870,28 @@ def main():
     # particles (3D) and trajectories (3D and map) towards deep blue with depth; the 3D panel's checkbox
     depth_tint = {"on": True, "depth": None, "changed": lambda: _tint_map_paths()}
 
+    # all round the globe: the globe instead of the flat 3D view
+    globe = land_bounds[3] - land_bounds[2] > 180
+
     def _build_3d(view=None, meshes=None):
-        view_3d[0] = _setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
-                               get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
-                               redraw=lambda: update_frame(get_current_t_index()), land=land, view=view,
-                               on_switched=_switched_3d,
-                               particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
-                               depth_tint=depth_tint, meshes=meshes, hidden_vectors=early_hidden)
+        if globe:
+            for layer in early_hidden:  # the globe hides the map's layers itself
+                if layer in viewer.layers:
+                    layer.visible = True
+            early_hidden.clear()
+            view_3d[0] = _setup_globe(viewer, args, frames, meshes or globe_mesh(), points_layer,
+                                      get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
+                                      redraw=lambda: update_frame(get_current_t_index()), view=view,
+                                      on_switched=_switched_3d,
+                                      particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
+                                      depth_tint=depth_tint)
+        else:
+            view_3d[0] = _setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
+                                   get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
+                                   redraw=lambda: update_frame(get_current_t_index()), land=land, view=view,
+                                   on_switched=_switched_3d,
+                                   particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
+                                   depth_tint=depth_tint, meshes=meshes, hidden_vectors=early_hidden)
         update_frame.after.append(view_3d[0])
         QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
         # only in 3D: on the way back to the map they are hidden while the map's are still hidden too
@@ -9692,7 +9961,7 @@ def main():
 
             def _make():  # the meshes off the GUI thread: the viewer stays responsive meanwhile
                 try:
-                    made.put(meshes_3d(args, land_bounds, land))
+                    made.put(globe_mesh() if globe else meshes_3d(args, land_bounds, land))
                 except Exception:
                     import traceback
                     made.put(traceback.format_exc())
@@ -10201,6 +10470,8 @@ def main():
                       lambda f: points_layer.events.visible.connect(
                           lambda event: None if switching[0] or viewer.dims.ndisplay == 3 else f()))
     particles_btn = view_control.buttons["Particles"]
+    view_control.size_changed = lambda f: setattr(points_layer, "current_size",
+                                                  float(np.clip(points_layer.current_size * f, 1, 60)))
     view_control.max_particles.set_value(args.max_particles_playing or view_control.max_particles.hi)
     view_control.max_particles_changed = lambda v: setattr(args, "max_particles_playing", int(v))
 
