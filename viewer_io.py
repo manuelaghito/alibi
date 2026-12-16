@@ -146,10 +146,13 @@ def opendrift_files(path) -> list:
     """The files behind path: a file, a folder of .nc files, or a glob pattern"""
     path = Path(path)
     if path.is_dir():
-        return sorted(path.glob("*.nc"))
-    if any(c in str(path) for c in "*?["):
-        return sorted(path.parent.glob(path.name))
-    return [path]
+        files = sorted(path.glob("*.nc"))
+    elif any(c in str(path) for c in "*?["):
+        files = sorted(path.parent.glob(path.name))
+    else:
+        return [path]
+    seen = set()  # a symlink to a file already listed (e.g. concatenated_stitched.nc) would load it twice
+    return [f for f in files if not (f.resolve() in seen or seen.add(f.resolve()))]
 
 
 def open_trajectory_files(files: list) -> xr.Dataset:
@@ -167,12 +170,17 @@ def open_trajectory_files(files: list) -> xr.Dataset:
                        join="outer", combine_attrs="override")
     else:
         offset = 0
+        for d in dss:
+            validate_stitched_or_raise(d)  # per file: remembered for each, slow on the joined set
         for i, d in enumerate(dss):
             dss[i] = d.assign_coords(trajectory=np.arange(offset, offset + d.sizes["trajectory"]))
             offset += d.sizes["trajectory"]
         print(f"{len(files)} files: separate runs, {offset} particles", flush=True)
-        ds = xr.concat(dss, dim="trajectory", data_vars="minimal", coords="minimal", compat="override",
-                       join="outer", combine_attrs="override")
+        with warnings.catch_warnings():  # dask, on the union of different output times: harmless
+            warnings.filterwarnings("ignore", "Increasing number of chunks")
+            ds = xr.concat(dss, dim="trajectory", data_vars="minimal", coords="minimal", compat="override",
+                           join="outer", combine_attrs="override")
+        ds.attrs["odv_layout"] = "stitched_or_classic"
     return ds.transpose("trajectory", "time", ...)
 
 
@@ -705,7 +713,7 @@ def detect_layout(ds: xr.Dataset) -> str:
 
 
 def validate_stitched_or_raise(ds: xr.Dataset) -> None:
-    layout = _memo(ds, "layout", lambda: detect_layout(ds))
+    layout = ds.attrs.get("odv_layout") or _memo(ds, "layout", lambda: detect_layout(ds))
     if layout == "compact":
         raise SystemExit(
             "This file uses skip's default 'compact' rebalance layout, where "
@@ -3837,9 +3845,12 @@ def _auto_grid_edges(bounds: tuple, res_m: float = None, cells_across: int = 250
         res_deg = res_m / DEG_M
         edges = lambda lo, hi: np.arange(np.floor(lo / res_deg), np.ceil(hi / res_deg) + 1) * res_m
         return transformer, edges(lon_min, lon_max), edges(lat_min, lat_max)
-    transformer = Transformer.from_crs(
-        "EPSG:4326", f"+proj=laea +lat_0={(lat_min + lat_max) / 2} +lon_0={(lon_min + lon_max) / 2} "
-        "+units=m +ellps=WGS84", always_xy=True)
+    if lon_max - lon_min > 180:  # a global run: Equal Earth as the display's, the whole width
+        proj = "+proj=eqearth +lon_0=0"
+        lon_min, lon_max = -180.0, 180.0
+    else:
+        proj = f"+proj=laea +lat_0={(lat_min + lat_max) / 2} +lon_0={(lon_min + lon_max) / 2}"
+    transformer = Transformer.from_crs("EPSG:4326", f"{proj} +units=m +ellps=WGS84", always_xy=True)
     t = np.linspace(0, 1, 50)
     edge_lon = np.concatenate([lon_min + t * (lon_max - lon_min), np.full(50, lon_max),
                                lon_max - t * (lon_max - lon_min), np.full(50, lon_min)])
@@ -3869,14 +3880,24 @@ def _auto_grid_arrays(bounds: tuple, res_m: float = None, visited=None, cells_ac
     depth = np.full((len(y), len(x)), np.inf)
     sea_mask = np.ones((len(y), len(x)), dtype=bool)
     try:
+        # cells with a corner off the projection's map (a global grid's corners), or across the dateline
+        # (drawn as a sliver across the map), are left out
+        ex, ey = np.meshgrid(x_edges, y_edges)
+        elon, elat = transformer.transform(ex, ey, direction="INVERSE")
+        on_map = np.isfinite(elat)
+        on_map = on_map[:-1, :-1] & on_map[1:, :-1] & on_map[:-1, 1:] & on_map[1:, 1:]
+        corners = np.stack([elon[:-1, :-1], elon[1:, :-1], elon[:-1, 1:], elon[1:, 1:]])
+        with np.errstate(invalid="ignore"):
+            on_map &= np.nanmax(corners, 0) - np.nanmin(corners, 0) < 180
         xx, yy = np.meshgrid(x, y)
-        lon_c, lat_c = transformer.transform(xx.ravel(), yy.ravel(), direction="INVERSE")
-        sea_mask = ~roaring_landmask().contains_many(
-            np.asarray(lon_c, dtype=float), np.asarray(lat_c, dtype=float)).reshape(sea_mask.shape)
+        lon_c, lat_c = transformer.transform(xx[on_map], yy[on_map], direction="INVERSE")
+        sea_mask = on_map.copy()
+        sea_mask[on_map] = ~roaring_landmask().contains_many(
+            np.asarray(lon_c, dtype=float), np.asarray(lat_c, dtype=float))
         if visited is not None:
             vx, vy = transformer.transform(*visited)
             hits, _, _ = np.histogram2d(vy, vx, bins=(y_edges, x_edges))
-            sea_mask |= hits > 0
+            sea_mask |= (hits > 0) & on_map
         if not sea_mask.any() and visited is not None:  # e.g. a lake missing from GSHHG
             print("auto grid: the land mask has no sea here, not using it", flush=True)
             sea_mask[:] = True

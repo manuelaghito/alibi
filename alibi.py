@@ -537,6 +537,129 @@ def keep_view_on_resize(viewer):
     return _KeepViewOnResize(viewer, canvas)
 
 
+def _pole_rows(projection):
+    """(top, bottom, equator) display rows of a map whose poles are its top and bottom lines (latlon,
+    Equal Earth, Mercator, ...), else None (a pole in the middle: polar or local projections)"""
+    lons = np.array([-170.0, -90.0, 0.0, 90.0, 170.0])
+    rows = []
+    for lat in (85.0, -85.0):
+        r = to_display_xy(lons, np.full(5, lat), projection)[0]
+        if not np.all(np.isfinite(r)) or np.ptp(r) > 1e-6 * max(1.0, np.abs(r).max()):
+            return None
+        rows.append(float(r[0]))
+    for i, lat in enumerate((90.0, -90.0)):  # the poles themselves when finite, else 85 (Mercator)
+        r = float(to_display_xy(0.0, lat, projection)[0])
+        if np.isfinite(r) and abs(r) < 1.5 * abs(rows[i]):  # Mercator's pole: huge, not inf
+            rows[i] = r
+    return rows[0], rows[1], float(to_display_xy(0.0, 0.0, projection)[0])
+
+
+def smooth_zoom(viewer, projection, step=1.23, ease=0.35, ms=15, slow_ms=80, globe_ease=0.06):
+    """2D: the mouse wheel zooms in a few frames instead of one jump (step per wheel notch, as napari),
+    about the cursor; on a world map (_pole_rows) the view is kept between the poles, centred on
+    the equator once it all fits, in the same frame as the zoom (napari's own wheel zoom is drawn
+    before its camera events, so a fix there came a frame late)"""
+    poles = _pole_rows(projection)
+    camera = _camera(viewer)
+    state = {"target": None, "anchor": None, "last": None, "ease": ease}
+    timer = QTimer(viewer.window._qt_window)
+    timer.setInterval(ms)
+
+    def _row(row, zoom):
+        if poles is None:
+            return row
+        top, bottom, equator = poles
+        half = viewer.canvas.size[0] / zoom / 2
+        return equator if 2 * half >= bottom - top else min(max(row, top + half), bottom - half)
+
+    def _tick():
+        z, target = camera.zoom, state["target"]
+        if target is None or not z > 0:
+            timer.stop()
+            return
+        now = time.perf_counter()
+        dt_ms = 1000 * (now - state["last"]) if state["last"] is not None else ms
+        state["last"] = now
+        # by time, not frames: the same glide when a frame draws slower than ms (a big concentration
+        # map), straight there when a frame takes longer than slow_ms
+        if abs(np.log(target / z)) < 2e-3 or (dt_ms > slow_ms and state["ease"] == ease):
+            new, state["target"] = target, None
+        else:
+            new = z * (target / z) ** (1 - (1 - state["ease"]) ** (min(dt_ms, slow_ms) / ms))
+        c = list(camera.center)
+        a = state["anchor"]
+        c[-2] = a[0] + (c[-2] - a[0]) * z / new
+        c[-1] = a[1] + (c[-1] - a[1]) * z / new
+        c[-2] = _row(c[-2], new)
+        camera.update({"center": tuple(c), "zoom": new})
+        if state["target"] is None:
+            timer.stop()
+            state["last"] = None
+
+    def _on_wheel(_viewer, event):
+        if viewer.dims.ndisplay != 2 or not event.delta[1]:
+            return
+        state["target"] = (state["target"] or camera.zoom) * step ** float(event.delta[1])
+        state["ease"] = ease
+        state["anchor"] = tuple(event.position[-2:])
+        event.handled = True
+        if not timer.isActive():
+            timer.start()
+            _tick()
+
+    def _fly(center, zoom):
+        """animate to center (row, col) at zoom: a zoom about the point that ends there"""
+        z, c = camera.zoom, np.array(camera.center[-2:])
+        k = z / zoom
+        if abs(1 - k) < 1e-3:
+            camera.center = (*camera.center[:-2], *center)
+            return
+        state["target"], state["ease"] = zoom, globe_ease
+        state["anchor"] = tuple((np.asarray(center) - c * k) / (1 - k))
+        if not timer.isActive():
+            timer.start()
+            _tick()
+
+    def _globe(_viewer=None):
+        """g: the whole globe (a world map), else napari's reset view"""
+        if viewer.dims.ndisplay != 2 or poles is None:
+            viewer.reset_view()
+            return
+        top, bottom, equator = poles
+        left, right = (float(to_display_xy(lon, 0.0, projection)[1]) for lon in (-180.0, 180.0))
+        h, w = viewer.canvas.size
+        _fly((equator, (left + right) / 2), 0.95 * min(h / (bottom - top), w / (right - left)))
+
+    def _on_pan(*_):  # panning (and anything else moving the camera) past a pole
+        if viewer.dims.ndisplay == 2 and camera.zoom > 0 and state["target"] is None:
+            c = list(camera.center)
+            row = _row(c[-2], camera.zoom)
+            if abs(row - c[-2]) > 1e-9 * max(1.0, abs(row)):
+                c[-2] = row
+                camera.center = tuple(c)
+
+    def _on_ndisplay(*_):
+        camera.mouse_zoom = viewer.dims.ndisplay != 2  # 3D: napari's own
+        state["target"] = None
+
+    timer.timeout.connect(_tick)
+    viewer.mouse_wheel_callbacks.append(_on_wheel)
+    viewer.bind_key("g", _globe, overwrite=True)
+    # napari's Alt+drag zoom box only while Alt is really down: after Alt+Tab the window can still think
+    # it is (its release went to the other window), and every drag drew a box instead of panning
+    for i, cb in enumerate(viewer.mouse_drag_callbacks):
+        if getattr(cb, "__name__", "") == "drag_to_zoom":
+            def _drag_to_zoom(v, event, _cb=cb):
+                if QApplication.queryKeyboardModifiers() & Qt.AltModifier:
+                    yield from _cb(v, event) or ()
+            viewer.mouse_drag_callbacks[i] = _drag_to_zoom
+    viewer.dims.events.ndisplay.connect(_on_ndisplay)
+    camera.events.center.connect(_on_pan)
+    camera.events.zoom.connect(_on_pan)
+    _on_ndisplay()
+    return _tick
+
+
 _SPRITE = codecs.decode("XSQ", "rot13")
 
 
@@ -5210,6 +5333,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             "weights": (str(args.weights.resolve()), args.weights.stat().st_mtime) if args.weights else None,
             **getattr(args, "subset_key", {}),
             **({"coastline": args.coastline} if args.coastline != "gshhg" and args.grid in ("auto", "latlon") else {}),
+            **({"auto_grid": 2} if args.grid == "auto" else {}),  # 2: global runs on Equal Earth
         }
 
         def _grid_bounds(grid, params):
@@ -5478,6 +5602,9 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             if filter_key is not None:
                 params["particle_filter"] = filter_key
             params.pop("coastline", None)
+            params.pop("auto_grid", None)
+            if settings["grid"] == "auto":
+                params["auto_grid"] = 2
             if settings.get("coastline", "gshhg") != "gshhg" and settings["grid"] in ("auto", "latlon"):
                 params["coastline"] = settings["coastline"]  # only the auto grid's land uses it
             if settings["depth_range"] is not None:
@@ -10585,6 +10712,7 @@ def main():
     QTimer.singleShot(1200, view_control.sync)
     # after the start-up layout (maximize, docks) settles, so the first view stays centred
     QTimer.singleShot(1500, lambda: keep_view_on_resize(viewer))
+    QTimer.singleShot(1500, lambda: smooth_zoom(viewer, projection or Projection(None)))
 
     def _ready():  # good news in the terminal too, not only the warnings
         times = f"{str(frames.time[0])[:16].replace('T', ' ')} .. {str(frames.time[-1])[:16].replace('T', ' ')}"
