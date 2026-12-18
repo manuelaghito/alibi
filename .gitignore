@@ -18,3 +18,4 @@ odv_*.sh
 run_*.sh
 refcount_test.py
 bench_frame.py
+docs/logo_options/
