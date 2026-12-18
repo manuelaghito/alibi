@@ -15,8 +15,8 @@ area; and shows the particles at their depth in 3D.
 
 ## Quick start
 
-Needs conda or mamba: if you have neither, install [Miniforge](https://conda-forge.org/miniforge/) (as for
-OpenDrift), or for a single small program [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html)
+Needs conda or mamba: if you have neither, install [Miniforge](https://conda-forge.org/miniforge/),
+or for a single small program [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html)
 (then `micromamba` instead of `conda` below).
 
 ```bash
