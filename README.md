@@ -13,53 +13,31 @@ concentration maps on that grid or a regular one, and shows which particles made
 concentration hotspot with a Shift+click; filters particles by variable, depth and
 area; and shows the particles at their depth in 3D.
 
-## Environment setup
+## Quick start
 
 ```bash
 git clone https://github.com/manuelaghito/alibi.git
 cd alibi
-conda create -n alibi python=3.12 -y
+conda env create -f environment.yml   # or, in Python 3.12 or newer: pip install -r requirements.txt
 conda activate alibi
-pip install "napari==0.10.0" "pyside6==6.12.0"
-pip install matplotlib xarray netCDF4 pyproj pandas numpy scipy roaring-landmask
+python alibi.py --demo                 # a small synthetic run: no data needed
 python alibi.py /path/to/opendrift_output.nc
 ```
 
-Python 3.12 or newer (3.11 only with PySide6 older than 6.12, see below). Optional: `shapely>=2.1` (land drawn as vector polygons instead of a
+Optional: `shapely>=2.1` (land drawn as vector polygons instead of a
 raster), `opendrift` (species names of ChemicalDrift runs that don't store them in the file),
 `psutil` (memory check on systems without `/proc/meminfo`), `pyarrow` and `zarr` (Parcels
 output, see below).
 
-**napari and PySide6 versions.** Tested so far: napari 0.10.0 with PySide6 6.11.3 (Python 3.11),
-and napari 0.9.2 with PySide6 6.7.3. Known not to work: PySide6 6.12 on Python 3.11, which crashes after
-some minutes of use (`Fatal Python error: none_dealloc` or `bool_dealloc ... Aborted`, printed in
-the terminal only: PySide6 releases `None` once too often, harmless from Python 3.12 on), and
-napari 0.10 with PySide6 older than 6.8.3, which refuses to start. alibi has not yet been tested widely enough for a complete list of working
-versions and dependencies: please report the versions you use when something fails
-(`python -c "import napari, PySide6; print(napari.__version__, PySide6.__version__)"`). To
-change PySide6, reinstall `pyside6`, `pyside6-essentials`, `pyside6-addons` and `shiboken6`
-together at the same version.
-
-**Linux desktop: Xorg rather than Wayland.** On Ubuntu 24.04 with GNOME on Wayland, GNOME Shell
-crashed (`GNOME Shell crashed with signal 11` in `journalctl`) while alibi replaced large 3D meshes
-(zooming in 3D with the seafloor detail on, many trajectories in 3D), which ends the whole desktop
-session. Under "Ubuntu on Xorg" (the gear icon at the bottom right of the login screen, after picking
-the user) a GNOME Shell crash does not end the session, and the 3D view also draws more smoothly. Qt
-then needs `libxcb-cursor0` (`Could not load the Qt platform plugin "xcb"`): `sudo apt install
-libxcb-cursor0`, or without sudo, copy the library into PySide6's own folder:
-
-```bash
-apt download libxcb-cursor0 && dpkg -x libxcb-cursor0_*.deb xcbcursor
-cp xcbcursor/usr/lib/x86_64-linux-gnu/libxcb-cursor.so.0* \
-   "$(python -c "import PySide6, os; print(os.path.join(os.path.dirname(PySide6.__file__), 'Qt', 'lib'))")"/
-```
+If it does not start or crashes, see [Troubleshooting](#troubleshooting).
 
 ## Configuration
 
 Site settings (local grid files, data folders, THREDDS URLs, cache folder) are read
 from a TOML file: `--config FILE`, else `$ALIBI_CONFIG`, else
 `~/.config/alibi/config.toml`. Without one, the built-in defaults need no
-local data: the Norkyst v3 and TOPAZ5 grids are downloaded once from met.no's THREDDS
+local data: only when a Norkyst v3 or TOPAZ5 grid is needed (`--grid` or `--land norkyst`/`topaz5`, or a run
+forced by those models whose grid file is not at hand), it is downloaded once from met.no's THREDDS
 into `~/.cache/alibi/` (retried a few times if the server is asleep; the
 viewer exits with advice if it never answers), and the options for special setups
 ([docs/special_setups.md](docs/special_setups.md)) are not available.
@@ -99,10 +77,6 @@ python alibi.py "/path/to/ladim_out_*.nc" --grid-file /path/to/roms_grid.nc
 
 ## Usage
 
-```bash
-python alibi.py /path/to/opendrift_output.nc
-```
-
 By default only the particles are shown, over the land the run used: GSHHG for
 OpenDrift's auto landmask, else the model grid's land mask. Play/scrub with the time slider; click a particle for its variables vs
 time; shift+click a concentration cell to rank the particles that passed through it.
@@ -135,11 +109,12 @@ positions instead of 57.
 
 | Flag | Meaning |
 |------|---------|
+| `--demo` | Open a small synthetic run ("ALIBI DEMO" written with particles in the North Sea) instead of an input (written once to the cache folder by `make_demo.py`) |
 | `--start`, `--end` | Time window to load, e.g. `2023-06-01` or `2023-06-01T06` (end included) |
 | `--output-step H` | Load one output time every H hours |
 | `--every N` | Load 1 particle in N, each weighing N times more |
 | `--grid-file` | Model grid file or URL for `--grid model` (when the output only records a reader name, or the file moved); LADiM: the run's ROMS grid |
-| `--local-copy` | Copy the input to a local temporary folder first (input on a slow network disk) |
+| `--local-copy`, `--tmp-dir` | Copy the input to a local temporary folder first (input on a slow network disk); where (default: the system's) |
 | `--config` | Settings file (see Configuration) |
 
 **Concentration**
@@ -149,6 +124,7 @@ positions instead of 57.
 | `--conc-period` | `none` (default, particles only), `instantaneous` (recomputed every frame), or a period mean: `hourly` ... `12-hourly`, `daily`, `weekly`, `monthly` |
 | `--grid` | Grid the concentration is binned on: `model` (the run's ocean model cells; default when the file/URL recorded in the output opens), `equal-area` (also `auto`: a regular equal-area grid over the particles, land from GSHHG/OSM; the fallback), `latlon` (the same with cells of equal size in degrees, smaller in area towards the poles), `norkyst`, `topaz5` (cut to the particles' extent, unless maps on the whole grid are cached already; Export's "full grid" writes the whole grid) |
 | `--conc-res-km` | Cell size of `--grid equal-area` (default: ~250 cells across) |
+| `--conc-res-deg` | Cell size in degrees of the lat/lon raster the concentration overlay is resampled to (default 0.01) |
 | `--conc-cell-deg` | Cell size of `--grid latlon` in degrees (default: ~250 cells across) |
 | `--zlevels`, `--no-surface-only` | Depth band boundaries (default `-50`); by default only the top band is shown |
 | `--weights FILE` | Per-particle factor on the concentration (`.npy` or text, one value per trajectory) |
@@ -178,6 +154,7 @@ positions instead of 57.
 | `--start-bounds LATMIN LATMAX LONMIN LONMAX` | Only particles that start in this box |
 | `--point-size`, `--border-width` | Particle dots (also adjustable in the layer controls) |
 | `--max-particles-playing`, `--play-visible-only` | Thin the particles drawn while playing (default 50,000); or draw only those in view |
+| `--verbose-log` | A line in the log for each frame and click too (large while playing) |
 | `--debug` | Every log line in the terminal too, and errors with napari's full tracebacks (by default: progress notes and one line per error; all in the log) |
 | `--log-file` | Debug/crash log (default `./alibi_logs/alibi_<timestamp>.log`) |
 
@@ -286,6 +263,32 @@ network filesystem (NFS, GPFS...: `[cache] concentration`, `auto` by default; a 
 next to the input is still used), keyed
 by every option that changes them, and recomputed when the input file is newer. The
 next start with the same options loads them in seconds. `--clear-cache` deletes them.
+
+## Troubleshooting
+
+**napari and PySide6 versions.** The environment file installs napari 0.10.0 with PySide6 6.12.0 on Python 3.12. Also tested: napari 0.10.0 with PySide6 6.11.3 (Python 3.11),
+and napari 0.9.2 with PySide6 6.7.3. Known not to work: PySide6 6.12 on Python 3.11, which crashes after
+some minutes of use (`Fatal Python error: none_dealloc` or `bool_dealloc ... Aborted`, printed in
+the terminal only: PySide6 releases `None` once too often, harmless from Python 3.12 on), and
+napari 0.10 with PySide6 older than 6.8.3, which refuses to start. alibi has not yet been tested widely enough for a complete list of working
+versions and dependencies: please report the versions you use when something fails
+(`python -c "import napari, PySide6; print(napari.__version__, PySide6.__version__)"`). To
+change PySide6, reinstall `pyside6`, `pyside6-essentials`, `pyside6-addons` and `shiboken6`
+together at the same version.
+
+**Linux desktop: Xorg rather than Wayland.** On Ubuntu 24.04 with GNOME on Wayland, GNOME Shell
+crashed (`GNOME Shell crashed with signal 11` in `journalctl`) while alibi replaced large 3D meshes
+(zooming in 3D with the seafloor detail on, many trajectories in 3D), which ends the whole desktop
+session. Under "Ubuntu on Xorg" (the gear icon at the bottom right of the login screen, after picking
+the user) a GNOME Shell crash does not end the session, and the 3D view also draws more smoothly. Qt
+then needs `libxcb-cursor0` (`Could not load the Qt platform plugin "xcb"`): `sudo apt install
+libxcb-cursor0`, or without sudo, copy the library into PySide6's own folder:
+
+```bash
+apt download libxcb-cursor0 && dpkg -x libxcb-cursor0_*.deb xcbcursor
+cp xcbcursor/usr/lib/x86_64-linux-gnu/libxcb-cursor.so.0* \
+   "$(python -c "import PySide6, os; print(os.path.join(os.path.dirname(PySide6.__file__), 'Qt', 'lib'))")"/
+```
 
 ## License
 

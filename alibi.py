@@ -1349,9 +1349,11 @@ def _load_steps(ds, every):
 
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("input", type=Path, help="OpenDrift output file, "
+    p.add_argument("input", type=Path, nargs="?", help="OpenDrift output file, "
                                             "a folder or quoted glob of them, or the same of LADIM output, or Parcels output "
                                             "(.parquet, .zarr)")
+    p.add_argument("--demo", action="store_true",
+                   help="Open a small synthetic run instead (make_demo.py, written once to the cache folder)")
     p.add_argument("--conc-period",
                    choices=("none", "instantaneous", *PERIOD_MODES), default="none",
                    help="Concentration map: 'none' (default) shows only the particles; "
@@ -1677,6 +1679,8 @@ def parse_args():
                         "app was doing, plus faulthandler native-crash dumps). "
                         "Default: ./alibi_logs/alibi_<timestamp>.log")
     args = p.parse_args()
+    if (args.input is None) == (not args.demo):
+        p.error("give an input file, or --demo")
     if args.grid == "equal-area":  # "auto" inside
         args.grid = "auto"
     if args.grid == "latlon":  # inside, its cell size as for the equal-area grid: in its x/y, km
@@ -8028,6 +8032,12 @@ def main():
     if args.land == "osm":
         args.land, args.coastline = "gshhg", "osm"
     config_file = viewer_io.apply_config(args.config)
+    if args.demo:
+        import make_demo
+        demo = Path(alibi_config.settings()["cache"]["dir"]) / "alibi_demo.nc"
+        if not demo.exists() or demo.stat().st_mtime < Path(make_demo.__file__).stat().st_mtime:
+            make_demo.write(demo)
+        args.input = demo
     viewer_io.COASTLINE = args.coastline
     LAND_LAYER_NAMES["gshhg"] = f"land ({viewer_io.COASTLINE_NAMES[args.coastline]})"
     args.max_particles_playing = args.max_particles_playing or None  # 0: no cap

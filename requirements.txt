@@ -1,0 +1,11 @@
+# alibi: pip install -r requirements.txt (Python 3.12 or newer); see README for the versions
+napari==0.10.0
+pyside6==6.12.0
+matplotlib
+xarray
+netCDF4
+pyproj
+pandas
+numpy
+scipy
+roaring-landmask
