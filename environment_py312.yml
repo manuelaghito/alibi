@@ -1,0 +1,18 @@
+# conda env create -f environment_py312.yml && conda activate alibi_py312   (on test: Python 3.12 + PySide6 6.12)
+# all from conda-forge: its Qt brings libxcb-cursor on Linux (the pip wheels need it from the system)
+name: alibi_py312
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - napari=0.10.0
+  - pyside6=6.12.1
+  - matplotlib
+  - xarray
+  - netcdf4
+  - pyproj
+  - pandas
+  - numpy
+  - scipy
+  - roaring-landmask
+  - shapely>=2.1
