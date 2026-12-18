@@ -1,9 +1,18 @@
 # conda env create -f environment.yml && conda activate alibi
+# all from conda-forge: its Qt brings libxcb-cursor on Linux (the pip wheels need it from the system)
 name: alibi
 channels:
   - conda-forge
 dependencies:
   - python=3.11
-  - pip
-  - pip:
-      - -r requirements.txt
+  - napari=0.10.0
+  - pyside6=6.11.3
+  - matplotlib
+  - xarray
+  - netcdf4
+  - pyproj
+  - pandas
+  - numpy
+  - scipy
+  - roaring-landmask
+  - shapely>=2.1

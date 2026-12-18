@@ -32,9 +32,9 @@ Optional: `opendrift` (species names of ChemicalDrift runs that don't store them
 `psutil` (memory check on systems without `/proc/meminfo`), `pyarrow` and `zarr` (Parcels
 output, see below).
 
-On Linux, Qt needs `libxcb-cursor0` (`sudo apt install libxcb-cursor0`; without sudo, see
-[Troubleshooting](#troubleshooting)); without it alibi stops at start with `Could not load the Qt platform
-plugin "xcb"`. If it does not start or crashes for another reason, see Troubleshooting too.
+With pip on Linux, Qt needs `libxcb-cursor0` from the system (the conda environment brings its own): see
+[Troubleshooting](#troubleshooting) if alibi stops at start with `Could not load the Qt platform plugin "xcb"`,
+or if it crashes for another reason.
 
 **Updating.** `git pull` fetches the newest alibi; now and then `environment.yml` changes too (new or other
 versions of the packages), so update the environment with it:
@@ -295,9 +295,10 @@ together at the same version.
 crashed (`GNOME Shell crashed with signal 11` in `journalctl`) while alibi replaced large 3D meshes
 (zooming in 3D with the seafloor detail on, many trajectories in 3D), which ends the whole desktop
 session. Under "Ubuntu on Xorg" (the gear icon at the bottom right of the login screen, after picking
-the user) a GNOME Shell crash does not end the session, and the 3D view also draws more smoothly. Qt
-then needs `libxcb-cursor0` (`Could not load the Qt platform plugin "xcb"`): `sudo apt install
-libxcb-cursor0`, or without sudo, copy the library into PySide6's own folder:
+the user) a GNOME Shell crash does not end the session, and the 3D view also draws more smoothly. With
+PySide6 from pip, Qt then needs `libxcb-cursor0` (`Could not load the Qt platform plugin "xcb"`; the conda
+environment has it): `sudo apt install libxcb-cursor0`, or without sudo, copy the library into PySide6's own
+folder:
 
 ```bash
 apt download libxcb-cursor0 && dpkg -x libxcb-cursor0_*.deb xcbcursor
