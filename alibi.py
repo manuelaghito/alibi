@@ -10087,11 +10087,13 @@ def main():
             while note_timer:
                 note_timer.pop().stop()
             try:
-                viewer.text_overlay.text = text or ""
-                viewer.text_overlay.position = "top_left"
-                viewer.text_overlay.font_size = 14
-                viewer.text_overlay.color = "white"
-                viewer.text_overlay.visible = bool(text)
+                canvas = getattr(viewer, "canvas", None)  # napari >= 0.9; text_overlay before (deprecated)
+                overlay = canvas.overlays.text if canvas is not None else viewer.text_overlay
+                overlay.text = text or ""
+                overlay.position = "top_left"
+                overlay.font_size = 14
+                overlay.color = "white"
+                overlay.visible = bool(text)
             except Exception as err:  # napari without a text overlay: the status bar still says it
                 log(f"3D: no text overlay ({err})")
                 return
@@ -10100,7 +10102,7 @@ def main():
 
                 def _tick():
                     dots[0] = dots[0] % 4 + 1
-                    viewer.text_overlay.text = text + " " + "." * dots[0]
+                    overlay.text = text + " " + "." * dots[0]
                 timer = QTimer()
                 timer.timeout.connect(_tick)
                 timer.start(400)

@@ -15,6 +15,10 @@ area; and shows the particles at their depth in 3D.
 
 ## Quick start
 
+Needs conda or mamba: if you have neither, install [Miniforge](https://conda-forge.org/miniforge/) (as for
+OpenDrift), or for a single small program [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html)
+(then `micromamba` instead of `conda` below).
+
 ```bash
 git clone https://github.com/manuelaghito/alibi.git
 cd alibi
@@ -31,6 +35,16 @@ output, see below).
 On Linux, Qt needs `libxcb-cursor0` (`sudo apt install libxcb-cursor0`; without sudo, see
 [Troubleshooting](#troubleshooting)); without it alibi stops at start with `Could not load the Qt platform
 plugin "xcb"`. If it does not start or crashes for another reason, see Troubleshooting too.
+
+**Updating.** `git pull` fetches the newest alibi; now and then `environment.yml` changes too (new or other
+versions of the packages), so update the environment with it:
+
+```bash
+git pull && conda env update -f environment.yml --prune
+```
+
+If something then behaves oddly, make the environment again from scratch: `conda env remove -n alibi`, then
+`conda env create -f environment.yml` as above.
 
 ## Configuration
 
