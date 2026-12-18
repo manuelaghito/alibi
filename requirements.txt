@@ -1,6 +1,6 @@
-# alibi: pip install -r requirements.txt (Python 3.11 or newer); see README for the versions
+# alibi: pip install -r requirements.txt (Python 3.12 or newer: PySide6 6.12 crashes on 3.11); see README for the versions
 napari==0.10.0
-pyside6==6.11.3
+pyside6==6.12.1
 matplotlib
 xarray
 netCDF4

@@ -4,9 +4,9 @@ name: alibi
 channels:
   - conda-forge
 dependencies:
-  - python=3.11
+  - python=3.12
   - napari=0.10.0
-  - pyside6=6.11.3
+  - pyside6=6.12.1
   - matplotlib
   - xarray
   - netcdf4

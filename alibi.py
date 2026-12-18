@@ -10057,7 +10057,36 @@ def main():
     # the 3D button's label: 2D once the 3D view is there (built and switched), not at the click
     switched_3d = []
 
+    note_timer = []
+
+    def _overlay_note(text):  # a note at the top left of the map with dots counting up, None to hide it
+        while note_timer:
+            note_timer.pop().stop()
+        try:
+            canvas = getattr(viewer, "canvas", None)  # napari >= 0.9; text_overlay before (deprecated)
+            overlay = canvas.overlays.text if canvas is not None else viewer.text_overlay
+            overlay.text = text or ""
+            overlay.position = "top_left"
+            overlay.font_size = 14
+            overlay.color = "white"
+            overlay.visible = bool(text)
+        except Exception as err:  # napari without a text overlay: the status bar still says it
+            log(f"3D: no text overlay ({err})")
+            return
+        if text:
+            dots = [0]
+
+            def _tick():
+                dots[0] = dots[0] % 4 + 1
+                overlay.text = text + " " + "." * dots[0]
+            timer = QTimer()
+            timer.timeout.connect(_tick)
+            timer.start(400)
+            note_timer.append(timer)
+            _tick()
+
     def _switched_3d():
+        _overlay_note(None)
         view_control.busy("3D", False)
         for f in switched_3d:
             f()
@@ -10069,45 +10098,20 @@ def main():
         if not view_control.is_busy("3D"):
             QTimer.singleShot(300_000, lambda: view_control.is_busy("3D") and _switched_3d())  # never stuck
         view_control.busy("3D", True, "3D" if on else "2D")
+        first = on and args.three_d is None and not built[0]
+        _overlay_note(("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief") if first
+                      else "Showing the 3D view" if on else "Back to the map")
         QTimer.singleShot(50, lambda: setattr(viewer.dims, "ndisplay", 3 if on else 2))  # once that is drawn
+    built = [False]
     view_control.bind("3D", _set_3d, lambda: viewer.dims.ndisplay == 3, switched_3d.append, on_text="2D")
     if args.three_d is not None:
         _build_3d()
     else:
         # without --3d: built at the first switch to 3D with napari's 2D/3D button
-        built = [False]
 
         def _no_3d_view():  # nothing switches: the label follows napari's own switch
             _switched_3d()
             viewer.dims.events.ndisplay.connect(lambda event: _switched_3d())
-
-        note_timer = []
-
-        def _overlay_note(text):  # a note at the top left of the map with dots counting up, None to hide it
-            while note_timer:
-                note_timer.pop().stop()
-            try:
-                canvas = getattr(viewer, "canvas", None)  # napari >= 0.9; text_overlay before (deprecated)
-                overlay = canvas.overlays.text if canvas is not None else viewer.text_overlay
-                overlay.text = text or ""
-                overlay.position = "top_left"
-                overlay.font_size = 14
-                overlay.color = "white"
-                overlay.visible = bool(text)
-            except Exception as err:  # napari without a text overlay: the status bar still says it
-                log(f"3D: no text overlay ({err})")
-                return
-            if text:
-                dots = [0]
-
-                def _tick():
-                    dots[0] = dots[0] % 4 + 1
-                    overlay.text = text + " " + "." * dots[0]
-                timer = QTimer()
-                timer.timeout.connect(_tick)
-                timer.start(400)
-                note_timer.append(timer)
-                _tick()
 
         def _lazy_3d(event=None):
             if built[0] or viewer.dims.ndisplay != 3:
@@ -10122,7 +10126,8 @@ def main():
             log("3D: building the 3D view")
             t_build = time.time()
             viewer.status = "Building the 3D view..."
-            _overlay_note("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief")
+            if not note_timer:  # napari's own 2D/3D button: no note from the click
+                _overlay_note("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief")
 
             made = queue.Queue()
 
@@ -10143,7 +10148,7 @@ def main():
                     if isinstance(meshes, str):
                         raise RuntimeError(meshes)
                     _build_3d(view, meshes)  # the layers, on the GUI thread
-                    _overlay_note(None)
+                    _overlay_note("Showing the 3D view")  # until switched
                     viewer.status = "Ready"
                     log(f"3D view ready in {time.time() - t_build:.0f} s", show=True)
                     if viewer.dims.ndisplay != 3:  # back on the map meanwhile: no switch to wait for

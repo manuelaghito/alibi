@@ -31,7 +31,7 @@ make the environment again: `conda env remove -n alibi`, then `conda env create 
 
 Optional: `opendrift` (species names of older ChemicalDrift files), `psutil` (memory check without
 `/proc/meminfo`), `pyarrow` and `zarr` (Parcels output). Without conda: `pip install -r requirements.txt`
-(Python 3.11 or newer), see [Troubleshooting](#troubleshooting).
+(Python 3.12 or newer), see [Troubleshooting](#troubleshooting).
 
 ## Configuration
 
@@ -268,9 +268,8 @@ next start with the same options loads them in seconds. `--clear-cache` deletes 
 
 ## Troubleshooting
 
-**Versions.** The environment file installs napari 0.10.0 with PySide6 6.11.3 on Python 3.11. Also
-tested: napari 0.9.2 with PySide6 6.7.3 on Python 3.11, and napari 0.10.0 with PySide6 6.12.0 on Python
-3.12 or newer. Known not to work: PySide6 6.12 on Python 3.11 (crashes after some minutes with
+**Versions.** The environment file installs napari 0.10.0 with PySide6 6.12.1 on Python 3.12. Also
+tested: napari 0.10.0 with PySide6 6.11.3, and napari 0.9.2 with PySide6 6.7.3, both on Python 3.11. Known not to work: PySide6 6.12 on Python 3.11 (crashes after some minutes with
 `Fatal Python error: none_dealloc` or `bool_dealloc`), and napari 0.10 with PySide6 older than 6.8.3
 (does not start). When something fails, please report your versions:
 `python -c "import napari, PySide6; print(napari.__version__, PySide6.__version__)"`.
