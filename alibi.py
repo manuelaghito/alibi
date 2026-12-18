@@ -6014,6 +6014,7 @@ def _land_skirt(height, row, col, faces, coast_m=1.5, slope=None):
             np.concatenate([row, row[ends]]), np.concatenate([col, col[ends]]),
             np.concatenate([faces, wall]).astype(faces.dtype))
 DEFAULT_EXAGGERATION_3D = 30.0
+DEMO_EXAGGERATION_3D = 10.0  # --demo: deep water, the sinking shows at 10
 
 
 def _seafloor_tiles(mesh, index, n=4):
@@ -6290,7 +6291,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         r0, r1, c0, c1 = frames.disp_extent
         extent_m = max(r1 - r0, c1 - c0) * m_per_unit
         deep_m = max(float(np.nanmax(-viewer_io.flat_values(frames.extra["z"]))), 1.0)
-    exag = args.three_d or DEFAULT_EXAGGERATION_3D
+    exag = args.three_d or (DEMO_EXAGGERATION_3D if args.demo else DEFAULT_EXAGGERATION_3D)
     log(f"3D: vertical exaggeration {exag:g} (extent {extent_m / 1000:.0f} km, deep {deep_m:.0f} m)")
 
     panel = QWidget()
@@ -10080,6 +10081,32 @@ def main():
             _switched_3d()
             viewer.dims.events.ndisplay.connect(lambda event: _switched_3d())
 
+        note_timer = []
+
+        def _overlay_note(text):  # a note at the top left of the map with dots counting up, None to hide it
+            while note_timer:
+                note_timer.pop().stop()
+            try:
+                viewer.text_overlay.text = text or ""
+                viewer.text_overlay.position = "top_left"
+                viewer.text_overlay.font_size = 14
+                viewer.text_overlay.color = "white"
+                viewer.text_overlay.visible = bool(text)
+            except Exception as err:  # napari without a text overlay: the status bar still says it
+                log(f"3D: no text overlay ({err})")
+                return
+            if text:
+                dots = [0]
+
+                def _tick():
+                    dots[0] = dots[0] % 4 + 1
+                    viewer.text_overlay.text = text + " " + "." * dots[0]
+                timer = QTimer()
+                timer.timeout.connect(_tick)
+                timer.start(400)
+                note_timer.append(timer)
+                _tick()
+
         def _lazy_3d(event=None):
             if built[0] or viewer.dims.ndisplay != 3:
                 return
@@ -10093,6 +10120,7 @@ def main():
             log("3D: building the 3D view")
             t_build = time.time()
             viewer.status = "Building the 3D view..."
+            _overlay_note("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief")
 
             made = queue.Queue()
 
@@ -10113,6 +10141,7 @@ def main():
                     if isinstance(meshes, str):
                         raise RuntimeError(meshes)
                     _build_3d(view, meshes)  # the layers, on the GUI thread
+                    _overlay_note(None)
                     viewer.status = "Ready"
                     log(f"3D view ready in {time.time() - t_build:.0f} s", show=True)
                     if viewer.dims.ndisplay != 3:  # back on the map meanwhile: no switch to wait for
@@ -10121,6 +10150,7 @@ def main():
                     import traceback
                     log(f"3D: building failed:\n{traceback.format_exc()}")
                     viewer.status = "Building the 3D view failed, see the log"
+                    _overlay_note(None)
                     _no_3d_view()
             threading.Thread(target=_make, daemon=True).start()
             QTimer.singleShot(100, _build)

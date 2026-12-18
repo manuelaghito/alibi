@@ -110,7 +110,7 @@ positions instead of 57.
 
 | Flag | Meaning |
 |------|---------|
-| `--demo` | Open a small synthetic run ("ALIBI DEMO" written with particles in the North Sea) instead of an input (written once to the cache folder by `make_demo.py`) |
+| `--demo` | Open a small synthetic run ("ALIBI DEMO" written with particles in the Ionian Sea) instead of an input (written once to the cache folder by `make_demo.py`) |
 | `--start`, `--end` | Time window to load, e.g. `2023-06-01` or `2023-06-01T06` (end included) |
 | `--output-step H` | Load one output time every H hours |
 | `--every N` | Load 1 particle in N, each weighing N times more |
