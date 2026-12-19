@@ -7466,25 +7466,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
 
     def _along(geom, px, py):
         """distance along the transect and from it (m) of points; NaN beyond its two ends"""
-        xy, cum = geom["xy"], geom["cum"]
-        along = np.full(len(px), np.nan)
-        across = np.full(len(px), np.inf)
-        past = np.full(len(px), np.inf)
-        last = len(xy) - 2
-        for k in range(len(xy) - 1):
-            a, d = xy[k], xy[k + 1] - xy[k]
-            length = np.sqrt(d @ d)
-            t = ((px - a[0]) * d[0] + (py - a[1]) * d[1]) / (d @ d)
-            tc = np.clip(t, 0.0, 1.0)  # beyond an inner end: the distance to the bend (the band's round corner)
-            dist = np.hypot(px - a[0] - tc * d[0], py - a[1] - tc * d[1])
-            over = np.abs(t - tc) * length
-            # in the corner outside a bend (as close to both segments) the segment it is less far past, at its
-            # own distance past the bend: not all at the bend's distance along (a column in the plot)
-            better = (((dist < across - 1e-3) | ((dist <= across + 1e-3) & (over < past)))
-                      & (t >= 0 if k == 0 else True) & (t <= 1 if k == last else True))
-            across[better], past[better] = dist[better], over[better]
-            along[better] = cum[k] + t[better] * length
-        return along, across
+        return viewer_io.transect_along(geom["xy"], geom["cum"], px, py)
 
     def _draw_band():
         if viewer.dims.ndisplay == 3:  # napari cannot add 2D shapes in 3D: drawn back on the map
@@ -7565,17 +7547,11 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
         key = (id(geom), half)
         if state.get("band_points") is not None and state["band_points"][0] == key:
             return state["band_points"][1]
-        lo, hi = geom["xy"].min(axis=0) - half, geom["xy"].max(axis=0) + half
-        # at most ~1M grid points in the box around the band (a narrow band: ~0.1 GB, 1 s)
-        step = max(np.sqrt(geom["cum"][-1] * 2 * half / 40_000), np.sqrt(np.prod(hi - lo) / 1e6), 50.0)
-        px, py = (a.ravel() for a in np.meshgrid(np.arange(lo[0], hi[0], step) + step / 2,
-                                                  np.arange(lo[1], hi[1], step) + step / 2))
-        along, across = _along(geom, px, py)
-        inside = np.isfinite(along) & (across <= half)
-        p_lon, p_lat = geom["to_m"].transform(px[inside], py[inside], direction="INVERSE")
-        floor = (np.nan_to_num(viewer_io.seafloor_depth_at(p_lon, p_lat, seafloor_beyond)) if inside.any()
+        px, py, along, area = viewer_io.transect_band_grid(geom["xy"], geom["cum"], half)
+        p_lon, p_lat = geom["to_m"].transform(px, py, direction="INVERSE")
+        floor = (np.nan_to_num(viewer_io.seafloor_depth_at(p_lon, p_lat, seafloor_beyond)) if len(px)
                  else np.empty(0))
-        out = (along[inside], floor, np.full(int(inside.sum()), step * step))
+        out = (along, floor, area)
         state["band_points"] = (key, out)
         return out
 
@@ -7623,8 +7599,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             if len(is_sediment):
                 sp = np.clip(np.nan_to_num(frames.values_at("specie", t, r, wait=False)), 0, len(is_sediment) - 1).astype(int)
                 water = ~is_sediment[sp]
-            return np.histogram2d(np.clip(depth[water], 0, z_edges[-1] - 1e-3), along[water],
-                                  bins=(z_edges, x_edges), weights=w[water])[0]
+            return viewer_io.transect_mass(along[water], depth[water], w[water], x_edges, z_edges)
 
         # a period mean on CORES threads (a week of 2-hourly output: 2.3 -> 0.4 s) when the values are in
         # memory; read from the file (a large run) one output time after the other
@@ -7642,12 +7617,7 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             if h is not None:
                 mass += h
         mass /= max(len(t_list), 1)
-        # water volume of each cell: over the band's points in its stretch, the part of the layer above
-        # each one's seafloor (none on land)
-        ix = np.clip(np.searchsorted(x_edges, p_along, side="right") - 1, 0, len(x_edges) - 2)
-        volume = np.array([np.bincount(ix, weights=p_area * np.clip(p_floor - z0, 0.0, z1 - z0),
-                                       minlength=len(x_edges) - 1)
-                           for z0, z1 in zip(z_edges[:-1], z_edges[1:])])
+        volume = viewer_io.transect_volume(x_edges, z_edges, p_along, p_floor, p_area)
         with np.errstate(divide="ignore", invalid="ignore"):
             conc = np.where(volume > 0, mass / volume, np.nan)
         out = (x_edges / 1000, z_edges, conc, label)

@@ -979,6 +979,56 @@ def nearest_on_ray(points, origin, direction, tolerance):
     return int(near[np.argmin(t[near])]) if near.size else None
 
 
+def transect_along(xy, cum, px, py):
+    """distance along a transect (vertices xy, cumulative distance cum, m) and from it of points px, py;
+    NaN beyond its two ends"""
+    along = np.full(len(px), np.nan)
+    across = np.full(len(px), np.inf)
+    past = np.full(len(px), np.inf)
+    last = len(xy) - 2
+    for k in range(len(xy) - 1):
+        a, d = xy[k], xy[k + 1] - xy[k]
+        length = np.sqrt(d @ d)
+        t = ((px - a[0]) * d[0] + (py - a[1]) * d[1]) / (d @ d)
+        tc = np.clip(t, 0.0, 1.0)  # beyond an inner end: the distance to the bend (the band's round corner)
+        dist = np.hypot(px - a[0] - tc * d[0], py - a[1] - tc * d[1])
+        over = np.abs(t - tc) * length
+        # in the corner outside a bend (as close to both segments) the segment it is less far past, at its
+        # own distance past the bend: not all at the bend's distance along (a column in the plot)
+        better = (((dist < across - 1e-3) | ((dist <= across + 1e-3) & (over < past)))
+                  & (t >= 0 if k == 0 else True) & (t <= 1 if k == last else True))
+        across[better], past[better] = dist[better], over[better]
+        along[better] = cum[k] + t[better] * length
+    return along, across
+
+
+def transect_band_grid(xy, cum, half):
+    """(x, y, distance along, area each) of points on a regular grid (at most ~40000) over the band within
+    half of a transect, m"""
+    lo, hi = xy.min(axis=0) - half, xy.max(axis=0) + half
+    # at most ~1M grid points in the box around the band (a narrow band: ~0.1 GB, 1 s)
+    step = max(np.sqrt(cum[-1] * 2 * half / 40_000), np.sqrt(np.prod(hi - lo) / 1e6), 50.0)
+    px, py = (a.ravel() for a in np.meshgrid(np.arange(lo[0], hi[0], step) + step / 2,
+                                              np.arange(lo[1], hi[1], step) + step / 2))
+    along, across = transect_along(xy, cum, px, py)
+    inside = np.isfinite(along) & (across <= half)
+    return px[inside], py[inside], along[inside], np.full(int(inside.sum()), step * step)
+
+
+def transect_mass(along, depth, weight, x_edges, z_edges):
+    """weight (depth, distance) in a transect's cells of points at distance along and depth (m, positive
+    down; deeper than the section: in its last layer)"""
+    return np.histogram2d(np.clip(depth, 0, z_edges[-1] - 1e-3), along, bins=(z_edges, x_edges), weights=weight)[0]
+
+
+def transect_volume(x_edges, z_edges, p_along, p_floor, p_area):
+    """water volume (depth, distance) of a transect's cells: over the band's points (transect_band_grid) in
+    each stretch, the part of the layer above each one's seafloor (none on land)"""
+    ix = np.clip(np.searchsorted(x_edges, p_along, side="right") - 1, 0, len(x_edges) - 2)
+    return np.array([np.bincount(ix, weights=p_area * np.clip(p_floor - z0, 0.0, z1 - z0), minlength=len(x_edges) - 1)
+                     for z0, z1 in zip(z_edges[:-1], z_edges[1:])])
+
+
 def flat_values(arr) -> np.ndarray:
     """every value of a (particle, output time) array, in one flat array: Ragged's packed ones (the
     others are NaN anyway), else all"""
