@@ -4559,7 +4559,7 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                     edge_crop_cells=0, top_n=CELL_RANK_TOP_N,
                     conc_water_layer=None, conc_sediment_layer=None, is_sediment_specie=None,
                     fetch_velocity_timeseries_async=lambda ts, token: None, rank_window="all",
-                    get_filtered_conc=lambda: None, get_points3d=lambda: None):
+                    get_filtered_conc=lambda: None, get_points3d=lambda: None, in_3d_map=lambda: False):
     """napari click handler for a Points layer: resolve the clicked LOCAL index
     (into the currently-displayed frame's .data, which changes every frame)
     back to the global trajectory row via get_current_rows(), then look up
@@ -4791,7 +4791,12 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                 log(f"click handler: treated as drag (shift_held={shift_held}), ignoring", verbose=True)
                 return
 
-            data_coords = points_layer.world_to_data(event.position)
+            position = np.asarray(event.position, dtype=float)
+            if in_3d_map() and abs(event.view_direction[-3]) > 1e-6:
+                # 3D: the maps are at sea level, where the line of sight through the click meets it, not
+                # event.position (on a plane through the camera centre)
+                position = position - position[-3] / event.view_direction[-3] * np.asarray(event.view_direction)
+            data_coords = points_layer.world_to_data(position)
 
             if shift_held:
                 # data_coords is (row, col) in the active Projection's
@@ -9950,6 +9955,7 @@ def main():
         fetch_velocity_timeseries_async=_fetch_velocity_timeseries_async,
         rank_window=args.rank_window, top_n=args.rank_top or 10**9, get_filtered_conc=_filtered_conc,
         get_points3d=lambda: view_3d[0].points3d if viewer.dims.ndisplay == 3 and view_3d[0] is not None else None,
+        in_3d_map=lambda: viewer.dims.ndisplay == 3 and view_3d[0] is not None and not globe,
     )
     for layer in list(viewer.layers):
         layer.mouse_drag_callbacks.append(click_callback)
