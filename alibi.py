@@ -2746,7 +2746,16 @@ class ViewControl(QWidget):
         self.zen.setFixedSize(32, 28)
         self.zen.setToolTip("Zen: only the map, full screen, every panel, the menus and the status bar hidden. "
                             "F11 too; Esc or F11 back. Space plays and pauses, the arrows step")
-        grid.addWidget(self.zen, len(self.ROWS), 0, Qt.AlignLeft | Qt.AlignVCenter)  # under 3D
+        self.hide_left = QPushButton("◀")
+        self.hide_left.setFixedSize(32, 28)
+        self.hide_left.setToolTip("Hide the panels on the left (this one too), as dragging their edge far "
+                                  "to the left; Ctrl+B shows them again")
+        corner = QHBoxLayout()
+        corner.setSpacing(4)
+        corner.addWidget(self.zen)
+        corner.addWidget(self.hide_left)
+        corner.addStretch(1)
+        grid.addLayout(corner, len(self.ROWS), 0)  # under 3D
         layout.addLayout(grid)
         self.status = QLabel("")
         self.status.setWordWrap(True)
@@ -10426,17 +10435,79 @@ def main():
             log("zen: off")
 
     view_control.zen.clicked.connect(lambda: _set_zen(True))
+    left_hidden = []  # the left panels Ctrl+B or the View panel's ◀ hid, shown again by Ctrl+B
+
+    # on the map's left edge while they are hidden; the main window's child, out of its layout (napari's
+    # QtViewer is a QSplitter: a child there becomes a pane)
+    show_left = QPushButton("▶", viewer.window._qt_window)
+    show_left.setFixedSize(16, 48)
+    show_left.setToolTip("Show the panels on the left again (Ctrl+B)")
+    show_left.hide()
+
+    def _place_show_left():
+        centre = viewer.window._qt_window.centralWidget().geometry()
+        show_left.move(centre.x(), centre.y() + (centre.height() - show_left.height()) // 2)
+        show_left.raise_()
+
+    def _toggle_left():
+        from qtpy.QtWidgets import QDockWidget
+        main_window = viewer.window._qt_window
+        if left_hidden:
+            for dock in left_hidden:
+                dock.show()
+            left_hidden.clear()
+            show_left.hide()
+            return
+        left_hidden.extend(d for d in main_window.findChildren(QDockWidget) if d.isVisible() and not d.isFloating()
+                           and main_window.dockWidgetArea(d) == Qt.LeftDockWidgetArea)
+        for dock in left_hidden:
+            dock.hide()
+        if left_hidden:
+            QTimer.singleShot(0, lambda: (_place_show_left(), show_left.show()))  # once the map has widened
+    show_left.clicked.connect(_toggle_left)
+    view_control.hide_left.clicked.connect(_toggle_left)
+
+    class _CollapseLeft(QObject):
+        """the left panels' splitter dragged well past their minimum width: they hide (as ◀; Ctrl+B back)"""
+        dragging = False
+
+        def eventFilter(self, obj, event):
+            kind = event.type()
+            if kind == QEvent.MouseButtonPress:
+                # Qt shows the split cursor over the docks' splitter; the left one is in the window's left half
+                self.dragging = (obj.cursor().shape() == Qt.SplitHCursor and event.button() == Qt.LeftButton
+                                 and event.position().x() < obj.width() / 2)
+            elif kind == QEvent.MouseButtonRelease:
+                self.dragging = False
+            elif kind == QEvent.Resize and show_left.isVisible():
+                QTimer.singleShot(0, _place_show_left)
+            elif kind == QEvent.MouseMove and self.dragging and not left_hidden:
+                from qtpy.QtWidgets import QDockWidget
+                docks = [d for d in obj.findChildren(QDockWidget) if d.isVisible() and not d.isFloating()
+                         and obj.dockWidgetArea(d) == Qt.LeftDockWidgetArea]
+                if docks and event.position().x() < 0.5 * min(d.minimumSizeHint().width() for d in docks):
+                    self.dragging = False
+                    _toggle_left()
+            return False
+
+    _collapse_left = _CollapseLeft(view_control)
+    viewer.window._qt_window.installEventFilter(_collapse_left)
 
     class _ZenKeys(QObject):
-        """F11 in and out of Zen, Esc out; in Zen Space plays and pauses. Not while typing in a field."""
+        """F11 in and out of Zen, Esc out; in Zen Space plays and pauses. Not while typing in a field.
+        Ctrl+B hides and shows the left panels."""
 
         def eventFilter(self, obj, event):
             if event.type() != QEvent.KeyPress or event.isAutoRepeat():
                 return False
             key = event.key()
+            main_window = getattr(viewer.window, "_qt_window", None)
+            if key == Qt.Key_B and event.modifiers() == Qt.ControlModifier and not zen["on"] \
+                    and main_window is not None and QApplication.activeWindow() is main_window:
+                _toggle_left()
+                return True
             if key not in (Qt.Key_F11, Qt.Key_Escape, Qt.Key_Space) or (key != Qt.Key_F11 and not zen["on"]):
                 return False
-            main_window = getattr(viewer.window, "_qt_window", None)
             if main_window is None or QApplication.activeWindow() is not main_window:
                 return False
             if key == Qt.Key_Space and isinstance(QApplication.focusWidget(), (QLineEdit, QAbstractSpinBox)):

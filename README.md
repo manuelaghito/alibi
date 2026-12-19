@@ -181,6 +181,7 @@ log scale on each side of 0.
 | Left / Right arrow | One output time back / forward; hold to play |
 | View panel's 3D button, or napari's 2D/3D | Switches view; in 3D, drag pans as on the map, Shift+, Ctrl+ or right-drag turns and tilts, Up/Down tilt, the wheel zooms |
 | View panel's Zen button, or F11 | Only the map, full screen; Space plays and pauses; Esc or F11 back |
+| View panel's ◀ button, Ctrl+B, or their edge dragged far to the left | Hides the panels on the left; the ▶ tab on the map's left edge or Ctrl+B shows them again |
 | Filter panel | Draw Start (where particles started) and Target (where they passed) boxes or polygons with the mouse |
 
 napari's console (the View panel's Console button, or napari's `>_`) has, besides `viewer`: `ds`, the loaded dataset
