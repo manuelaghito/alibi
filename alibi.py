@@ -63,7 +63,7 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolb
 from matplotlib.figure import Figure  # noqa: E402
 from matplotlib import colormaps as mpl_colormaps  # noqa: E402
 from matplotlib.cm import ScalarMappable  # noqa: E402
-from matplotlib.colors import Normalize, LogNorm, PowerNorm, ListedColormap, to_rgba  # noqa: E402
+from matplotlib.colors import Normalize, LogNorm, PowerNorm, SymLogNorm, ListedColormap, to_rgba  # noqa: E402
 from matplotlib import dates as mdates  # noqa: E402
 
 # napari's built-in Points-layer "point size" GUI slider has a hard floor of
@@ -2529,7 +2529,8 @@ class ColorByControl(QWidget):
         layout.addWidget(self.cmap_combo, 1)
 
         self.log_checkbox = QCheckBox("log")
-        self.log_checkbox.setToolTip("Log color scale (positive variables only)")
+        self.log_checkbox.setToolTip("Log color scale; from 0 (e.g. age): three decades below the largest value; "
+                                     "never positive (e.g. z): on the magnitude; both signs (velocities): log on each side of 0")
         self.log_checkbox.stateChanged.connect(self._emit)
         layout.addWidget(self.log_checkbox)
 
@@ -3720,14 +3721,19 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
             return np.tile(base, (n, 1))
         vmin, vmax = _color_by_range(color_by)
         cmap = mpl_colormaps[state["color_by_colormap"]]
-        # LogNorm requires vmin > 0 -- not meaningful for a variable that's
-        # ever <=0 (z, specie, status, ...) anyway, so silently fall back to
-        # linear rather than erroring if the checkbox is on but doesn't apply.
-        if state["color_by_log"] and vmin > 0:
-            norm = LogNorm(vmin=vmin, vmax=vmax)
-        else:
-            norm = Normalize(vmin=vmin, vmax=vmax)
-        return cmap(norm(frame[color_by]))
+        values = np.asarray(frame[color_by], dtype=float)
+        if state["color_by_log"] and vmin < 0 < vmax:  # both signs (velocities): log on each side of 0
+            linthresh = max(-vmin, vmax) * 1e-2  # linear within 1/100 of the largest magnitude
+            return cmap(SymLogNorm(linthresh, vmin=vmin, vmax=vmax, base=10)(values))
+        if state["color_by_log"]:
+            # from 0 (e.g. age): three decades below the largest; never positive (e.g. z): on the magnitude,
+            # the same way round as linear
+            sign = 1.0 if vmin >= 0 else -1.0
+            lo, hi = sorted((sign * vmin, sign * vmax))
+            norm = LogNorm(vmin=lo if lo > 0 else hi * 1e-3, vmax=hi, clip=True)
+            scaled = np.asarray(norm(np.maximum(sign * values, norm.vmin)).filled(np.nan))
+            return cmap(scaled if sign > 0 else 1 - scaled)
+        return cmap(Normalize(vmin=vmin, vmax=vmax)(values))
 
     def _face_colors(rows, frame):
         n = len(rows)
