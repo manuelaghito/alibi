@@ -6040,7 +6040,7 @@ def _skirt(depth, row, col, faces, i, j, coarse_index, coarse_depth):
             np.concatenate([faces, wall]).astype(faces.dtype))
 
 
-DETAIL_CELLS_3D = 60_000  # 3D: a seafloor detail's cells (the grid rectangle around the view): ~300 k points, ~1 s
+DETAIL_CELLS_3D = 120_000  # 3D: a seafloor detail's cells (the grid rectangle around the view and a margin): ~600 k points, ~0.3 s
 # 3D: the 800 m seafloor by itself once the view is at most ~95 x 95 km (its grid rectangle up to ~2x: Norkyst's
 # grid is turned)
 AUTO_DETAIL_CELLS = 30_000
@@ -6431,9 +6431,9 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     row_layout.addWidget(detail_btn)
     detail_state = {"busy": False, "again": False, "bounds": None, "step": None}
 
-    def _view_bounds():
+    def _view_bounds(margin=0.25):
         height, width = viewer.window._qt_viewer.canvas.size  # napari: (height, width)
-        r0, r1, c0, c1 = _camera_view_bounds(cam.center, cam.zoom, (height, width), margin=0.25)
+        r0, r1, c0, c1 = _camera_view_bounds(cam.center, cam.zoom, (height, width), margin=margin)
         rr, cc = np.meshgrid(np.linspace(r0, r1, 9), np.linspace(c0, c1, 9))
         v_lon, v_lat = from_display_xy(rr.ravel(), cc.ravel(), projection)
         return float(np.min(v_lat)), float(np.max(v_lat)), float(np.min(v_lon)), float(np.max(v_lon))
@@ -6444,15 +6444,20 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         AUTO_DETAIL_CELLS 800 m cells (with the margin) and when the view is not already inside the 800 m detail"""
         if viewer.dims.ndisplay != 3 or not detail_btn.isChecked():
             return
+        def cells_800m(b):
+            return (b[1] - b[0]) * (b[3] - b[2]) * 111.2 ** 2 * np.cos(np.radians(0.5 * (b[0] + b[1]))) / 0.64
+
         bounds = _view_bounds()
         if auto:
-            km2 = (bounds[1] - bounds[0]) * (bounds[3] - bounds[2]) * 111.2 ** 2 * np.cos(
-                np.radians(0.5 * (bounds[0] + bounds[1])))
             old = detail_state["bounds"]
-            if (km2 / 0.64 > AUTO_DETAIL_CELLS
+            if (cells_800m(bounds) > AUTO_DETAIL_CELLS
                     or (old is not None and detail_state["step"] == 1 and old[0] <= bounds[0]
                         and bounds[1] <= old[1] and old[2] <= bounds[2] and bounds[3] <= old[3])):
                 return
+        # built wider than the view, so panning stays inside it a while: the widest margin still at 800 m
+        # (Norkyst's grid is turned: its rectangle around an area is up to 2x as large)
+        bounds = next((b for b in map(_view_bounds, (1.0, 0.75, 0.5))
+                       if 2 * cells_800m(b) <= DETAIL_CELLS_3D), bounds)
         if detail_state["busy"]:
             detail_state["again"] = True
             return
