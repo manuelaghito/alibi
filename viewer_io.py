@@ -968,6 +968,17 @@ class Ragged:
         return Ragged(self.spans, values)
 
 
+def nearest_on_ray(points, origin, direction, tolerance):
+    """Index of the point (n, 3) within tolerance (scalar or (n,), same units) of the line through origin
+    along direction, the nearest to origin along it when several are; None when none is"""
+    v = np.asarray(direction, dtype=float)
+    v = v / np.linalg.norm(v)
+    d = np.asarray(points, dtype=float) - np.asarray(origin, dtype=float)
+    t = d @ v
+    near = np.flatnonzero(np.linalg.norm(d - t[:, None] * v, axis=1) <= tolerance)
+    return int(near[np.argmin(t[near])]) if near.size else None
+
+
 def flat_values(arr) -> np.ndarray:
     """every value of a (particle, output time) array, in one flat array: Ragged's packed ones (the
     others are NaN anyway), else all"""

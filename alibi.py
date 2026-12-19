@@ -4557,7 +4557,7 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                     edge_crop_cells=0, top_n=CELL_RANK_TOP_N,
                     conc_water_layer=None, conc_sediment_layer=None, is_sediment_specie=None,
                     fetch_velocity_timeseries_async=lambda ts, token: None, rank_window="all",
-                    get_filtered_conc=lambda: None):
+                    get_filtered_conc=lambda: None, get_points3d=lambda: None):
     """napari click handler for a Points layer: resolve the clicked LOCAL index
     (into the currently-displayed frame's .data, which changes every frame)
     back to the global trajectory row via get_current_rows(), then look up
@@ -4616,6 +4616,7 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
     an actual click.
     """
     CLICK_DRAG_THRESHOLD_PX = 4
+    CLICK_PICK_PX = 5  # 3D: at least this close to the line of sight, in screen pixels
 
     # rank_particles_for_cell can still take a few real seconds even after
     # the lifetime-bbox prefilter (a dense/wide ranking window, or a click
@@ -4937,14 +4938,23 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                 threading.Thread(target=_do_rank, daemon=True).start()
                 return
 
-            # Not points_layer.get_value(): it reads .size as data units, but
-            # these markers are in screen pixels (see _use_fixed_pixel_size in
-            # main()). Same square hit box and last-drawn-wins, in pixels.
-            half_size = points_layer.size * points_layer.scale_factor / 2
-            hits = np.nonzero(np.all(
-                np.abs(points_layer.data - np.asarray(data_coords)) <= half_size[:, None], axis=1
-            ))[0]
-            value = hits[-1] if len(hits) else None
+            points3d = get_points3d()
+            if points3d is not None and len(points3d.data) == len(points_layer.data):
+                # 3D: event.position is on a plane through the camera centre, not where the particle under the
+                # cursor is: the particle nearest the line of sight, within its marker (screen pixels)
+                world = np.asarray(points3d.data) * np.asarray(points3d.scale) + np.asarray(points3d.translate)
+                half_px = np.maximum(np.asarray(points_layer.size, dtype=float) / 2, CLICK_PICK_PX)
+                value = viewer_io.nearest_on_ray(world, np.asarray(event.position)[-3:],
+                                                 np.asarray(event.view_direction)[-3:], half_px / event.camera_zoom)
+            else:
+                # Not points_layer.get_value(): it reads .size as data units, but
+                # these markers are in screen pixels (see _use_fixed_pixel_size in
+                # main()). Same square hit box and last-drawn-wins, in pixels.
+                half_size = points_layer.size * points_layer.scale_factor / 2
+                hits = np.nonzero(np.all(
+                    np.abs(points_layer.data - np.asarray(data_coords)) <= half_size[:, None], axis=1
+                ))[0]
+                value = hits[-1] if len(hits) else None
             if value is None:
                 if len(get_selected_rows()) > 0:
                     set_selected(None)
@@ -9860,6 +9870,7 @@ def main():
         is_sediment_specie=is_sediment_specie,
         fetch_velocity_timeseries_async=_fetch_velocity_timeseries_async,
         rank_window=args.rank_window, top_n=args.rank_top or 10**9, get_filtered_conc=_filtered_conc,
+        get_points3d=lambda: view_3d[0].points3d if viewer.dims.ndisplay == 3 and view_3d[0] is not None else None,
     )
     for layer in list(viewer.layers):
         layer.mouse_drag_callbacks.append(click_callback)
