@@ -2094,6 +2094,28 @@ def roaring_landmask():
 
 
 
+def land_at(lon, lat):
+    """roaring_landmask's land test at these points, kept in GRID_CACHE_DIR: loading the land mask takes
+    seconds and holds Python's GIL meanwhile (the viewer's window stalls)"""
+    lon, lat = np.asarray(lon, dtype=float).ravel(), np.asarray(lat, dtype=float).ravel()
+    key = hashlib.sha1(lon.tobytes() + lat.tobytes() + str(COASTLINE).encode()).hexdigest()[:16]
+    path = os.path.join(GRID_CACHE_DIR, f"land_at_{key}.npy")
+    try:
+        return np.load(path)
+    except (OSError, ValueError):
+        pass
+    land = np.asarray(roaring_landmask().contains_many(lon, lat), dtype=bool)
+    try:
+        os.makedirs(GRID_CACHE_DIR, exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            np.save(f, land)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+    return land
+
+
 def _gshhg_vector_land_mesh(lat_min, lat_max, lon_min, lon_max):
     """COASTLINE's land polygons (roaring_landmask's own, the ones its land test uses) clipped to the
     box and triangulated, as build_land_mesh; None when shapely can't triangulate (< 2.1)"""
@@ -3954,8 +3976,7 @@ def _auto_grid_arrays(bounds: tuple, res_m: float = None, visited=None, cells_ac
         xx, yy = np.meshgrid(x, y)
         lon_c, lat_c = transformer.transform(xx[on_map], yy[on_map], direction="INVERSE")
         sea_mask = on_map.copy()
-        sea_mask[on_map] = ~roaring_landmask().contains_many(
-            np.asarray(lon_c, dtype=float), np.asarray(lat_c, dtype=float))
+        sea_mask[on_map] = ~land_at(lon_c, lat_c)
         if visited is not None:
             vx, vy = transformer.transform(*visited)
             hits, _, _ = np.histogram2d(vy, vx, bins=(y_edges, x_edges))

@@ -99,3 +99,15 @@ def test_local_cache_and_clear(run_file, monkeypatch):
     viewer_io.save_concentration_cache(local, total_mass_stack=np.zeros(3))
     assert viewer_io.clear_concentration_cache(run_file) == 2
     assert not os.path.exists(next_to_run) and not os.path.exists(local)
+
+
+
+def test_land_test_from_disk(monkeypatch):
+    # the land mask loads once per set of points (a grid's cells): later from GRID_CACHE_DIR, no stall in the viewer
+    lon, lat = np.array([14.2, 18.0]), np.array([37.5, 36.0])  # Sicily, the Ionian Sea
+    np.testing.assert_array_equal(viewer_io.land_at(lon, lat), [True, False])
+
+    def no_mask():
+        raise AssertionError("the land mask loaded again")
+    monkeypatch.setattr(viewer_io, "roaring_landmask", no_mask)
+    np.testing.assert_array_equal(viewer_io.land_at(lon, lat), [True, False])
