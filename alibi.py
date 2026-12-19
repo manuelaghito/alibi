@@ -5684,7 +5684,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                         frames.ensure_loaded(var)
                     var_filter = [(frames.extra[var], items) for var, items, _text in var_filter]
                 mass = viewer_io.FilteredColumns(mass, row_mask, var_filter)
-            out = viewer_io.build_concentration_mesh_stack(
+            out = viewer_io.build_concentration_mesh_stack_in_process(
                 frames.lon, frames.lat, frames.extra["z"], mass, frames.extra["specie"],
                 frames.time, viewer_io.species_names(ds),
                 period="step" if settings["mode"] == "instantaneous" else settings["mode"],

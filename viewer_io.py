@@ -15,6 +15,7 @@ requires that guarantee and refuses compact-mode input (see detect_layout).
 """
 from __future__ import annotations
 
+import contextlib
 import glob
 import hashlib
 import json
@@ -5098,6 +5099,139 @@ def build_concentration_mesh_stack(
     _progress(1.0, "done")
     return (geo["vertices"], geo["faces"], outs["water"], outs["sediment"], outs["total"],
             sea_mask, geo["edge_cropped"], period_centers, t_edges.values)
+
+
+def _netcdf_locks():
+    """the locks every netCDF/HDF5 read here takes (ours, then xarray's)"""
+    from xarray.backends.netCDF4_ import NETCDF4_PYTHON_LOCK
+    return [_NETCDF_LOCK, NETCDF4_PYTHON_LOCK]
+
+
+def _stacks_by_file(out):
+    """out (build_concentration_mesh_stack's) with its memory-mapped stacks as their file names, to send"""
+    return tuple(("file", a.filename) if i in (2, 3, 4) and isinstance(a, np.memmap) else a for i, a in enumerate(out))
+
+
+def _stacks_from_files(out):
+    return tuple(np.load(a[1], mmap_mode="r") if isinstance(a, tuple) and a[:1] == ("file",) else a for a in out)
+
+
+class _PipeWriter:
+    """a child's stdout: its lines printed by the parent"""
+    def __init__(self, conn):
+        self.conn = conn
+
+    def write(self, text):
+        self.conn.send(("print", text))
+        return len(text)
+
+    def flush(self):
+        pass
+
+
+def build_concentration_mesh_stack_in_process(*args, progress=None, check=None, on_batch=None, stats=None, **kw):
+    """build_concentration_mesh_stack in a child process (forked: it has the particle arrays without a copy),
+    so the GUI process stays responsive; the callbacks are called here, as they would be there, and an Aborted
+    from progress or check stops the child at once. Off Linux: in this process"""
+    if not sys.platform.startswith("linux"):
+        return build_concentration_mesh_stack(*args, progress=progress, check=check, on_batch=on_batch,
+                                              stats=stats, **kw)
+    import multiprocessing
+    import signal
+    here, there = multiprocessing.Pipe()
+    locks = _netcdf_locks()
+    for lock in locks:  # no other thread in netCDF/HDF5 when forking: the child's copies of them are free
+        lock.acquire()
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)  # fork with threads: the locks above
+            pid = os.fork()
+    except BaseException:
+        for lock in reversed(locks):
+            lock.release()
+        raise
+    for lock in reversed(locks):
+        lock.release()
+    if pid == 0:  # the child: only numpy work and this pipe, never Qt
+        code = 0
+        try:
+            here.close()
+            sys.stdout = sys.stderr = _PipeWriter(there)  # their locks may be held by a thread not here
+
+            def child_check(*a):
+                there.send(("check", a))
+                if not there.recv():
+                    raise Aborted()
+
+            child_stats = {}
+            out = build_concentration_mesh_stack(
+                *args, progress=lambda frac, text: there.send(("progress", frac, text)),
+                check=None if check is None else child_check,
+                on_batch=None if on_batch is None else lambda out, so_far, visited, ready: there.send(
+                    ("batch", _stacks_by_file(out), dict(so_far), visited, ready)),
+                stats=child_stats, **kw)
+            there.send(("done", _stacks_by_file(out), child_stats, _GEO_CACHE[:]))
+        except Aborted:
+            there.send(("aborted",))
+        except BaseException:
+            import traceback
+            there.send(("error", traceback.format_exc()))
+            code = 1
+        finally:
+            os._exit(code)
+    there.close()
+    last, done = (0.0, "computing"), False
+    try:
+        while True:
+            if not here.poll(0.25):
+                if progress is not None:
+                    progress(*last)  # Aborted when the user has aborted meanwhile
+                if os.waitpid(pid, os.WNOHANG)[0]:
+                    pid = None
+                    raise RuntimeError("the concentration process ended without a result (out of memory?)")
+                continue
+            try:
+                msg = here.recv()
+            except EOFError:
+                raise RuntimeError("the concentration process ended without a result (out of memory?)") from None
+            if msg[0] == "progress":
+                last = msg[1:]
+                if progress is not None:
+                    progress(*last)
+            elif msg[0] == "print":
+                print(msg[1], end="", flush=True)
+            elif msg[0] == "check":
+                try:
+                    check(*msg[1])
+                except Aborted:
+                    here.send(False)
+                    raise
+                here.send(True)
+            elif msg[0] == "batch":
+                on_batch(_stacks_from_files(msg[1]), *msg[2:])
+            elif msg[0] == "done":
+                done = True
+                if stats is not None:
+                    stats.update(msg[2])
+                _GEO_CACHE[:] = msg[3]  # the grid it built, for the export
+                return _stacks_from_files(msg[1])
+            elif msg[0] == "aborted":
+                raise Aborted()
+            else:
+                raise RuntimeError(f"the concentration process failed:\n{msg[1]}")
+    finally:
+        here.close()
+        if pid is not None:
+            if not done:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            os.waitpid(pid, 0)
+        if not done and kw.get("out_path"):  # its half-written stacks
+            for path in stack_paths(kw["out_path"]).values():
+                with contextlib.suppress(OSError):
+                    os.remove(path + ".tmp")
 
 
 def mesh_grid_shape(vertices):
