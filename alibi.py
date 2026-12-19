@@ -2657,7 +2657,7 @@ class ViewControl(QWidget):
     inspector panels. bind() connects each one; an unbound one stays greyed out."""
 
     ROWS = (("Playback", "Color by", "Filter"), ("Concentration", "Transect", "Inspector"),
-            ("Mass",), ("3D", "Particles", "Trajectories"))
+            ("Mass", "Console"), ("3D", "Particles", "Trajectories"))
     TIPS = {"Playback": "The Playback panel: time slider, play, speed",
             "Color by": "The Color by panel: colour the particles by a variable",
             "Filter": "The Filter panel: filters on variables (depth: z), start and passing areas",
@@ -2669,6 +2669,8 @@ class ViewControl(QWidget):
             "Trajectories": "The paths of the filtered particles (Filter panel), at most the number below",
             "Transect": "The Transect panel: particles and concentration along a line drawn on the map",
             "Inspector": "The Particle inspector: a clicked particle's variables over time",
+            "Console": "napari's Python console (its >_ button): viewer, ds (the loaded data), args, "
+                       "selected_rows() and current_rows()",
             "Mass": "The Mass panel: the mass in each specie (dissolved, SPM, sediment...) over time, and "
                     "the degraded and volatilized mass. Runs with species only (ChemicalDrift)"}
 
@@ -10784,6 +10786,9 @@ def main():
     # napari's console (>_ button): the loaded data, besides `viewer`
     viewer.update_console({"ds": ds, "args": args, "selected_rows": get_selected_rows,
                            "current_rows": get_current_rows})
+    qt_viewer = viewer.window._qt_viewer  # the View panel's Console button: napari's own toggle
+    view_control.bind("Console", lambda on: on != qt_viewer.dockConsole.isVisible() and qt_viewer.toggle_console_visibility(),
+                      qt_viewer.dockConsole.isVisible, qt_viewer.dockConsole.visibilityChanged.connect)
     log("Opening the window...", show=True)
     log(f"{ds.sizes['trajectory']} particles, {frames.n_time} timesteps. Entering napari.run()...")
     # After the event loop has started: napari restores its saved window geometry on show, and

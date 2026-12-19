@@ -179,7 +179,7 @@ the mouse. The View panel's Trajectories button draws the paths of the filtered 
 | View panel's Zen button, or F11 | Only the map, full screen; Space plays and pauses; Esc or F11 back |
 | Filter panel | Draw Start (where particles started) and Target (where they passed) boxes or polygons with the mouse |
 
-napari's console (the `>_` button) has, besides `viewer`: `ds`, the loaded dataset
+napari's console (the View panel's Console button, or napari's `>_`) has, besides `viewer`: `ds`, the loaded dataset
 (dims `trajectory, time`); `args`, the options; `selected_rows()` and `current_rows()`, the
 rows in `ds` of the selected particles and of those drawn now. For example
 `ds.isel(trajectory=selected_rows()).to_dataframe()`.
