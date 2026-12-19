@@ -303,8 +303,8 @@ def subset_dataset(ds: xr.Dataset, *, start=None, end=None, step_hours=None, eve
             raise SystemExit(f"--output-step {step_hours} h is not a multiple of the output step ({dt / 3600:g} h)")
     t0 = int(np.searchsorted(full["time"].values, ds["time"].values[0]))
     ds = ds.isel(time=slice(None, None, stride), trajectory=slice(None, None, every))
-    ds.attrs.update(odv_every=every, odv_n_trajectory_file=n_traj, odv_time_stride=stride,
-                    odv_source=StridedSource(full, 0, every, t0, stride))
+    ds.attrs = dict(ds.attrs, odv_every=every, odv_n_trajectory_file=n_traj, odv_time_stride=stride,
+                    odv_source=StridedSource(full, 0, every, t0, stride))  # not in full's attrs
     return ds
 
 
@@ -538,7 +538,7 @@ def trim_inactive_rows(ds: xr.Dataset, block: int = 200_000) -> xr.Dataset:
         return ds
     first, last = span
     ds = ds.isel(trajectory=slice(first, last + 1))
-    ds.attrs.update(odv_rows=(first, last + 1))
+    ds.attrs = dict(ds.attrs, odv_rows=(first, last + 1))
     if isinstance(ds.attrs.get("odv_source"), StridedSource):
         ds.attrs["odv_source"] = ds.attrs["odv_source"].shifted(first)
     return ds
