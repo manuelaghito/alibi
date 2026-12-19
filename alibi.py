@@ -10770,13 +10770,16 @@ def main():
         points_layer.visible = particles_btn.isChecked()
         switching[0] = False
 
-    def _particles_after_switch(event=None):  # back on the map: its particles as the button says
-        # the selected paths: in 3D their copy at depth
+    def _flat_paths():  # the selected paths: in 3D their copy at depth
         path_layer.visible = viewer.dims.ndisplay != 3 or view_3d[0] is None or not hasattr(view_3d[0], "set_tracks")
+
+    def _particles_after_switch(event=None):  # back on the map: its particles as the button says
+        _flat_paths()
         if viewer.dims.ndisplay != 3:
             switching[0] = True
             QTimer.singleShot(200, _particles_back)
     viewer.dims.events.ndisplay.connect(_particles_after_switch)
+    switched_3d.append(_flat_paths)  # again once switched: the first 3D view is built after the switch
     # one Filter panel: the variable filters above the start / passing one
     filter_panel = QWidget()
     _filter_layout = QVBoxLayout(filter_panel)
