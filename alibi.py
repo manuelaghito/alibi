@@ -563,6 +563,9 @@ def _pole_rows(projection):
     return rows[0], rows[1], float(to_display_xy(0.0, 0.0, projection)[0])
 
 
+START_ZOOM_S = 0.3  # the glide to the start view
+
+
 def smooth_zoom(viewer, projection, step=1.23, ease=0.35, ms=15, slow_ms=80, globe_ease=0.06):
     """2D: the mouse wheel zooms in a few frames instead of one jump (step per wheel notch, as napari),
     about the cursor; on a world map (_pole_rows) the view is kept between the poles, centred on
@@ -10847,9 +10850,18 @@ def main():
         extent_r, extent_c = max(r_max - r_min, 1e-6), max(c_max - c_min, 1e-6)
         zoom = min(np.sqrt(height * width / (5.0 * extent_r * extent_c)),
                    0.9 * min(height / extent_r, width / extent_c))
-        cam.center = (0.5 * (r_min + r_max), 0.5 * (c_min + c_max))
-        cam.zoom = float(zoom)
-        started_view[:] = [(tuple(np.round(cam.center[-2:], 6)), round(float(cam.zoom), 9))]
+        c0, z0 = np.array(cam.center[-2:], dtype=float), float(cam.zoom)
+        c1, z1 = np.array([0.5 * (r_min + r_max), 0.5 * (c_min + c_max)]), float(zoom)
+        started_view[:] = [(tuple(np.round(c1, 6)), round(z1, 9))]
+        t0 = time.time()
+
+        def _glide():  # there in START_ZOOM_S, eased in and out, the zoom by equal factors
+            f = min((time.time() - t0) / START_ZOOM_S, 1.0)
+            e = f * f * (3 - 2 * f)
+            cam.center, cam.zoom = (tuple(c1), z1) if f >= 1 else (tuple(c0 + e * (c1 - c0)), z0 * (z1 / z0) ** e)
+            if f < 1:
+                QTimer.singleShot(15, _glide)
+        _glide()
     QTimer.singleShot(1200, _start_view)  # once the window is maximized and the panels are in place
     QTimer.singleShot(2500, _start_view)  # and after a late resize (slow window managers)
     # napari's layer controls and layer list start hidden (Window menu); after the window has
