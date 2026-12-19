@@ -495,7 +495,16 @@ def keep_screen_width(viewer, layer, px):
     layer.events.edge_width.connect(lambda *_: None if state["ours"] else later())
     _camera(viewer).events.zoom.connect(_debounce(_apply))
     _apply()
+
+    def _scale(factor, lo=0.5, hi=20.0):
+        state["px"] = float(np.clip(state["px"] * factor, lo, hi))
+        _apply()
+    _SCREEN_WIDTH_SCALE[id(layer)] = _scale
     return layer
+
+
+_SCREEN_WIDTH_SCALE = {}  # id(layer) -> scale(factor): its width in screen pixels times factor
+keep_screen_width.scale = lambda layer, factor: _SCREEN_WIDTH_SCALE[id(layer)](factor)
 
 
 class _KeepViewOnResize(QObject):
@@ -2670,6 +2679,9 @@ class ViewControl(QWidget):
         grid.setHorizontalSpacing(4)
         self.buttons = {}
         self.size_changed = None  # called with the factor for the particles' size
+        self.width_changed = None  # called with the factor for the trajectories' width
+        sized = {"Particles": ("·", "●", "particles", lambda f: self.size_changed and self.size_changed(f)),
+                 "Trajectories": ("─", "━", "trajectories", lambda f: self.width_changed and self.width_changed(f))}
         for row, names in enumerate(self.ROWS):
             for col, name in enumerate(names):
                 btn = QPushButton(name)
@@ -2678,21 +2690,23 @@ class ViewControl(QWidget):
                 btn.setToolTip(self.TIPS[name])
                 btn.setMinimumWidth(0)
                 self.buttons[name] = btn
-                if name != "Particles":
+                if name not in sized:
                     grid.addWidget(btn, row, col)
                     continue
-                # [·] Particles [●]: smaller and larger particles, without napari's layer controls
+                # [·] Particles [●]: smaller and larger particles (thinner and thicker trajectories), without
+                # napari's layer controls
+                small, large, what, changed = sized[name]
                 cell = QHBoxLayout()
                 cell.setSpacing(2)
-                for text, factor, tip in (("·", 1 / 1.25, "Smaller particles"), (None, None, None),
-                                          ("●", 1.25, "Larger particles")):
+                for text, factor, tip in ((small, 1 / 1.25, f"Smaller {what}"), (None, None, None),
+                                          (large, 1.25, f"Larger {what}")):
                     if text is None:
                         cell.addWidget(btn, 1)
                         continue
                     step = QPushButton(text)
                     step.setFixedWidth(20)
                     step.setToolTip(tip)
-                    step.clicked.connect(lambda _=False, f=factor: self.size_changed and self.size_changed(f))
+                    step.clicked.connect(lambda _=False, f=factor, changed=changed: changed(f))
                     cell.addWidget(step)
                 grid.addLayout(cell, row, col)
         self.max_changed = None  # called when the maximum below has changed
@@ -2713,7 +2727,7 @@ class ViewControl(QWidget):
         grid.addWidget(self.max_particles, len(self.ROWS), self.ROWS[-1].index("Particles"))
         # columns of equal width
         width = max([self.max_paths.minimumSizeHint().width(), self.max_particles.minimumSizeHint().width()]
-                    + [b.sizeHint().width() + (44 if n == "Particles" else 0) for n, b in self.buttons.items()])
+                    + [b.sizeHint().width() + (44 if n in sized else 0) for n, b in self.buttons.items()])
         for c in range(len(self.ROWS[0])):
             grid.setColumnStretch(c, 1)
             grid.setColumnMinimumWidth(c, width)
@@ -10715,6 +10729,13 @@ def main():
     particles_btn = view_control.buttons["Particles"]
     view_control.size_changed = lambda f: setattr(points_layer, "current_size",
                                                   float(np.clip(points_layer.current_size * f, 1, 60)))
+
+    def _paths_width(f):
+        keep_screen_width.scale(many_paths_layer, f)
+        for layer in viewer.layers:  # and in the 3D view, where they are drawn again
+            if layer.name == "trajectories 3D":
+                layer.edge_width = float(np.clip(layer.edge_width * f, 1e-3, 1e6))
+    view_control.width_changed = _paths_width
     view_control.max_particles.set_value(args.max_particles_playing or view_control.max_particles.hi)
     view_control.max_particles_changed = lambda v: setattr(args, "max_particles_playing", int(v))
 
