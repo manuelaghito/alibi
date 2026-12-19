@@ -4693,7 +4693,8 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
             set_cell_highlight(None)
             set_colorbar_marker(None, None)
             return
-        set_cell_highlight(cell_index)
+        first, last = (str(t)[:16].replace("T", " ") for t in (t_start, np.datetime64(t_end, "ns") - np.timedelta64(1, "ns")))
+        set_cell_highlight(cell_index, first if first == last else f"{first} – {last}")
         set_colorbar_marker(water_value, sediment_value)
         log(f"shift-click: cell_index={cell_index} window=[{t_start},{t_end}) "
             f"-> {len(ranked)} particle(s)")
@@ -5051,10 +5052,12 @@ def _make_cell_highlight_layer(viewer, vertices, projection: Projection):
     """
     highlight_layer = list_when_used(viewer, keep_screen_width(viewer, napari.layers.Shapes(
         name="selected cell", shape_type="polygon", edge_color="black", face_color="transparent",
+        features={"label": np.empty(0, dtype=object)}, text={"string": "{label}", "color": "black", "size": 9,
+                                                             "anchor": "upper_left"},
     ), CELL_HIGHLIGHT_EDGE_WIDTH))
     mesh = {"vertices": vertices}
 
-    def set_cell_highlight(cell_index):
+    def set_cell_highlight(cell_index, label=""):
         if cell_index is None:
             if len(highlight_layer.data) > 0:
                 set_shapes_data(highlight_layer, [], "polygon")
@@ -5062,7 +5065,11 @@ def _make_cell_highlight_layer(viewer, vertices, projection: Projection):
         v00, v01, v10, v11 = mesh["vertices"][4 * cell_index: 4 * cell_index + 4]
         corners = np.array([v00, v01, v11, v10])  # walk the actual perimeter
         poly = np.column_stack(to_display_xy(corners[:, 1], corners[:, 0], projection))
-        set_shapes_data(highlight_layer, [poly], "polygon")
+        # the label beside the cell: its text's upper left at a tiny unseen shape on the cell's upper right corner
+        corner = np.array([poly[:, 0].min(), poly[:, 1].max()])
+        set_shapes_data(highlight_layer, [poly, corner + 1e-6 * (poly - poly.min(axis=0))], "polygon")
+        highlight_layer.features = {"label": np.array(["", f"  {label}"], dtype=object)}
+        highlight_layer.edge_color = np.array([[0, 0, 0, 1], [0, 0, 0, 0]], dtype=float)
 
     # a new grid from the concentration panel
     set_cell_highlight.set_vertices = lambda v: mesh.update(vertices=v)
@@ -5492,7 +5499,7 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
         # the layers of grids computed before, hidden but kept (shown again from the layer list): each
         # {"grid": (grid, res_km, bounds), "layers": {key: layer}, "st": its maps, "shown": {key: period}}
         kept = []
-        highlight = [lambda cell_index: None]
+        highlight = [lambda cell_index, label="": None]
 
         sed_species = [n.lower().startswith("sed") for n in viewer_io.species_names(ds)]
 
@@ -5896,8 +5903,8 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             p = int(st["period_idx"][t_index])
             return float(st["water"][p][cell_index]), float(st["sediment"][p][cell_index])
 
-        def set_cell_highlight(cell_index):
-            highlight[0](cell_index)
+        def set_cell_highlight(cell_index, label=""):
+            highlight[0](cell_index, label)
 
         update_concentration.get_cell_value = get_cell_value
         update_concentration.shown_filter = lambda: st.get("particle_filter")  # (row_mask, var_filter) or None
