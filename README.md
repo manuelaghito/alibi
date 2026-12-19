@@ -288,6 +288,11 @@ cp xcbcursor/usr/lib/x86_64-linux-gnu/libxcb-cursor.so.0* \
 the whole desktop session. Log in with "Ubuntu on Xorg" instead (the gear icon at the bottom right of the
 login screen): there a crash does not end the session, and the 3D view draws more smoothly.
 
+## Tests
+
+Unit tests of the data side (concentration maps, `--every`, the cache) on small synthetic runs, no data or
+network needed: `conda install -c conda-forge pytest`, then `python -m pytest` in the alibi folder.
+
 ## License
 
 GPL-2.0, the same as OpenDrift. See `LICENSE`.
