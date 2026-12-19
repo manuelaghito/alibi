@@ -6207,7 +6207,8 @@ def _meshes_3d(args, land_bounds, land):
 
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
               get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None,
-              on_switched=None, particles_wanted=lambda: True, depth_tint=None, meshes=None, hidden_vectors=None):
+              on_switched=None, particles_wanted=lambda: True, depth_tint=None, meshes=None, hidden_vectors=None,
+              selected_marker=None, get_selected_rows=lambda: ()):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
     exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
@@ -6223,7 +6224,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     through3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D (through the seafloor)",
                                      size=args.point_size, face_color="yellow", border_width=0,
                                      blending="translucent_no_depth", opacity=PARTICLES_THROUGH_OPACITY)
-    layers.extend([points3d, through3d])
+    # the selected particle's red dot at its depth: the map's is 2D, drawn at the surface in 3D
+    marker3d = napari.layers.Points(np.empty((0, 3)), name="selected particle 3D", face_color="red",
+                                    border_color="black", border_width=0.1, size=args.point_size,
+                                    blending="translucent_no_depth")
+    layers.extend([points3d, through3d, marker3d])
     points3d.events.visible.connect(lambda event: setattr(through3d, "visible", points3d.visible))
     # the map's trajectories (a Vectors layer, which napari fails to draw in 3D) and selected paths, at the
     # particles' depth: set_paths, set_tracks
@@ -6517,6 +6522,25 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                     layer.size = np.asarray(points_layer.size)
                     layer.face_color = face
             layer.refresh()
+        _put_marker()
+
+    def _put_marker(event=None):
+        rows = get_selected_rows()
+        if (selected_marker is None or viewer.dims.ndisplay != 3 or not len(selected_marker.data)
+                or len(rows) != 1):
+            marker3d.data = np.empty((0, 3))
+            return
+        z = np.asarray(frames.extra["z"][np.asarray(rows[:1]), get_current_t_index()], dtype=np.float64)
+        marker3d.data = np.array([[np.nan_to_num(z[0]) / m_per_unit, *np.asarray(selected_marker.data)[0, -2:]]])
+        marker3d.size = np.asarray(selected_marker.size)
+
+    if selected_marker is not None:
+        selected_marker.events.data.connect(_put_marker)
+
+        def _marker_2d_off(event=None):
+            if selected_marker.visible and viewer.dims.ndisplay == 3:
+                selected_marker.visible = False
+        selected_marker.events.visible.connect(_marker_2d_off)
 
     shown_3d = [False]
     # and the 2D arrows: napari fails to draw a Vectors layer in 3D, on every repaint (given: those hidden
@@ -6578,8 +6602,9 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                 viewer.layers.move(viewer.layers.index(layer), max(viewer.layers.index(f) for f in flat) + 1)
 
     def _points_on_top():
-        """particles 3D drawn last, their faint copy (without the depth test) after them"""
-        for layer in (points3d, through3d):
+        """particles 3D drawn last, their faint copy (without the depth test) after them, the selected one's dot
+        last"""
+        for layer in (points3d, through3d, marker3d):
             if layer in viewer.layers and viewer.layers.index(layer) != len(viewer.layers) - 1:
                 viewer.layers.move(viewer.layers.index(layer), len(viewer.layers))
 
@@ -6603,11 +6628,14 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                     layer.visible = on and (layer not in (points3d, through3d) or particles_wanted())
                     if on and layer not in viewer.layers:
                         viewer.add_layer(layer)
-                        if layer in (points3d, through3d):
+                        if layer in (points3d, through3d, marker3d):
                             fixed_pixel_size(layer)
             if update_layers is not None:
                 update_layers()
             points_layer.visible = not on
+            if selected_marker is not None:
+                selected_marker.visible = not on
+            _put_marker()
             log(f"3D: switch, layers added and shown in {time.time() - t_switch:.1f} s")
             # the active layer is the shown particles: napari reads the active layer's value under the
             # mouse, and the hidden one's sizes are not kept up (an error at each mouse move)
@@ -10040,7 +10068,8 @@ def main():
                                    redraw=lambda: update_frame(get_current_t_index()), land=land, view=view,
                                    on_switched=_switched_3d,
                                    particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
-                                   depth_tint=depth_tint, meshes=meshes, hidden_vectors=early_hidden)
+                                   depth_tint=depth_tint, meshes=meshes, hidden_vectors=early_hidden,
+                                   selected_marker=selected_marker_layer, get_selected_rows=get_selected_rows)
         update_frame.after.append(view_3d[0])
         QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
         # only in 3D: on the way back to the map they are hidden while the map's are still hidden too
