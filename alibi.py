@@ -1596,11 +1596,10 @@ def parse_args():
                         "is still only lazy-loaded on first toggle-visible "
                         "once this flag adds the layer).")
     p.add_argument("--3d", dest="three_d", type=float, nargs="?", const=0.0, default=None, metavar="EXAG",
-                   help="3D view (napari's 2D/3D button): particles at their depth over the seafloor "
-                        "(Norkyst's, else ETOPO1's), depth exaggerated EXAG times (default 30; adjustable in the "
-                        "3D panel). Clicks, "
-                        "drawing and the other layers stay as in 2D, in the surface plane. Without "
-                        "--3d, it is built at the first press of napari's 2D/3D button instead of at start.")
+                   help="Start in the 3D view (the View panel's 2D button goes back to the map): particles at "
+                        "their depth over the seafloor (Norkyst's, else ETOPO1's), depth exaggerated EXAG times "
+                        "(default 30, 10 with --demo; adjustable in the 3D panel). Drawing (filter areas, transect) goes back to "
+                        "the map. Without --3d, it is built at the first press of the 3D button instead of at start.")
     p.add_argument("--show-bathymetry", action="store_true",
                    help="Add a seafloor-depth backdrop layer (Norkyst's own "
                         "native grid bathymetry, --grid norkyst only; "
@@ -10838,6 +10837,8 @@ def main():
         log(f"alibi ready in {time.time() - _STARTED:.0f} s: {what}", show=True)
         log(_gl_renderer(viewer), show=True)
     QTimer.singleShot(1600, _ready)  # once the window is up and laid out
+    if args.three_d is not None:  # --3d: start in it, from the start view (set again at 2.5 s)
+        QTimer.singleShot(2600, lambda: _set_3d(True))
     if args.sprite and "opendrift_class" not in ds.attrs:
         log("sprites: only for OpenDrift output")
     elif args.sprite:

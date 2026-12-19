@@ -144,7 +144,7 @@ positions instead of 57.
 | `--coarse-land DEG` | Coarse GSHHG land beyond the detailed land: a lon/lat box DEG degrees beyond the particles east and west, DEG/2 north and south, from 45 a circle around them; 0: none (default: the config's `coarse_around_deg`, 10) |
 | `--coastline` | `gshhg` (default) or `osm` coastline data, for the land backdrop and the equal-area grid |
 | `--projection` | `auto` (default: equal-area centred on the particles), `latlon`, or any pyproj CRS, e.g. `EPSG:3575` |
-| `--3d [EXAG]` | 3D view (napari's 2D/3D button): particles and their trajectories at their depth, with land relief and the seafloor (ETOPO1, downloaded once; within Norkyst v3 and TOPAZ5 their own seafloor); depth exaggerated EXAG times (default auto: the depth range at 5 % of the width, at most 50; adjustable in the 3D panel); without it, built at the first press of the View panel's 3D button (or napari's 2D/3D button) |
+| `--3d [EXAG]` | Start in the 3D view (the View panel's 2D button goes back to the map): particles and their trajectories at their depth, with land relief and the seafloor (ETOPO1, downloaded once; within Norkyst v3 and TOPAZ5 their own seafloor); depth exaggerated EXAG times (default 30, 10 with `--demo`; adjustable in the 3D panel); without it, built at the first press of the View panel's 3D button (or napari's 2D/3D button) |
 | `--show-osm`, `--show-reader-coverage` | OSM coastline contour; outline of each reader's coverage |
 | `--show-bathymetry` | Seafloor depth (`--grid norkyst`) |
 
