@@ -8231,10 +8231,8 @@ def main():
             for step, every, gb, gb_needed, lean in reductions:
                 what = [f"--output-step {step:g}"] if step != steps["step_hours"] else []
                 what += [f"--every {every}"] if every != args.every else []
-                options.append(f"{' '.join(what)}: " + (
-                    f"only the positions kept, {gb_needed:.1f} GB (depth read from the file and map positions "
-                    f"converted as shown: slower playback)"
-                    if lean else f"about {gb:.1f} GB"))
+                options.append(f"{' '.join(what)} + optimized memory: {gb_needed:.1f} GB (slower playback)" if lean
+                               else f"{' '.join(what)}: about {gb:.1f} GB")
             options.append("Exit")
             picked = _choose_in_terminal(message + ".", options, default=0 if fits or len(options) == 2 else 1)
             if picked is None:  # no terminal: as before, the advice
@@ -8250,8 +8248,8 @@ def main():
             if step != steps["step_hours"]:
                 args.output_step = step
             args.every = every
-            log(f"Loading less, chosen at start-up: {options[picked].split(':')[0]}")
-            print(f"Next time, the same with: {options[picked].split(':')[0]}", flush=True)
+            log(f"Loading less, chosen at start-up: {options[picked].split(':')[0].split(' + ')[0]}")
+            print(f"Next time, the same with: {options[picked].split(':')[0].split(' + ')[0]}", flush=True)
     viewer_io.validate_stitched_or_raise(ds)
     # the run's own Norkyst source: its local his files when reachable, else its THREDDS reader
     _his_dir = viewer_io.norkyst_his_dir_from_readers(ds)
