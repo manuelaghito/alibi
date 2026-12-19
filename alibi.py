@@ -1608,7 +1608,10 @@ def parse_args():
                    help="Start in the 3D view (the View panel's 2D button goes back to the map): particles at "
                         "their depth over the seafloor (Norkyst's, else ETOPO1's), depth exaggerated EXAG times "
                         "(default 30, 10 with --demo; adjustable in the 3D panel). Drawing (filter areas, transect) goes back to "
-                        "the map. Without --3d, it is built at the first press of the 3D button instead of at start.")
+                        "the map.")
+    p.add_argument("--no-3d-prebuild", action="store_true",
+                   help="Don't build the 3D view's seafloor and land relief in the background at start "
+                        "(built at the first switch to 3D instead)")
     p.add_argument("--show-bathymetry", action="store_true",
                    help="Add a seafloor-depth backdrop layer (Norkyst's own "
                         "native grid bathymetry, --grid norkyst only; "
@@ -10178,70 +10181,79 @@ def main():
         if not view_control.is_busy("3D"):
             QTimer.singleShot(300_000, lambda: view_control.is_busy("3D") and _switched_3d())  # never stuck
         view_control.busy("3D", True, "3D" if on else "2D")
-        first = on and args.three_d is None and not built[0]
+        first = on and not built[0]
         _overlay_note(("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief") if first
                       else "Showing the 3D view" if on else "Back to the map")
         QTimer.singleShot(50, lambda: setattr(viewer.dims, "ndisplay", 3 if on else 2))  # once that is drawn
     built = [False]
     view_control.bind("3D", _set_3d, lambda: viewer.dims.ndisplay == 3, switched_3d.append, on_text="2D")
-    if args.three_d is not None:
-        _build_3d()
-    else:
-        # without --3d: built at the first switch to 3D with napari's 2D/3D button
+    # built at the first switch to 3D (--3d: the View panel's switch, once the window is up), off the GUI thread
 
-        def _no_3d_view():  # nothing switches: the label follows napari's own switch
-            _switched_3d()
-            viewer.dims.events.ndisplay.connect(lambda event: _switched_3d())
+    def _no_3d_view():  # nothing switches: the label follows napari's own switch
+        _switched_3d()
+        viewer.dims.events.ndisplay.connect(lambda event: _switched_3d())
 
-        def _lazy_3d(event=None):
-            if built[0] or viewer.dims.ndisplay != 3:
-                return
-            built[0] = True
-            cam = _camera(viewer)
-            view = (tuple(cam.center[-2:]), cam.zoom)  # still the 2D view: connected first
-            if not frames.ensure_loaded("z"):
-                log("3D: no z in the output, the 3D view stays flat")
-                _no_3d_view()
-                return
-            log("3D: building the 3D view")
-            t_build = time.time()
-            viewer.status = "Building the 3D view..."
-            if not note_timer:  # napari's own 2D/3D button: no note from the click
-                _overlay_note("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief")
+    meshes_made = []  # the queue the meshes come in, once their thread has started
 
+    def _make_meshes():
+        """the 3D view's meshes off the GUI thread, started once: at start-up, or at the first switch to 3D"""
+        if not meshes_made:
             made = queue.Queue()
 
-            def _make():  # the meshes off the GUI thread: the viewer stays responsive meanwhile
+            def _make():
                 try:
                     made.put(globe_mesh() if globe else meshes_3d(args, land_bounds, land))
                 except Exception:
                     import traceback
                     made.put(traceback.format_exc())
-
-            def _build():
-                try:
-                    meshes = made.get_nowait()
-                except queue.Empty:
-                    QTimer.singleShot(100, _build)
-                    return
-                try:
-                    if isinstance(meshes, str):
-                        raise RuntimeError(meshes)
-                    _build_3d(view, meshes)  # the layers, on the GUI thread
-                    _overlay_note("Showing the 3D view")  # until switched
-                    viewer.status = "Ready"
-                    log(f"3D view ready in {time.time() - t_build:.0f} s", show=True)
-                    if viewer.dims.ndisplay != 3:  # back on the map meanwhile: no switch to wait for
-                        _switched_3d()
-                except Exception:
-                    import traceback
-                    log(f"3D: building failed:\n{traceback.format_exc()}")
-                    viewer.status = "Building the 3D view failed, see the log"
-                    _overlay_note(None)
-                    _no_3d_view()
             threading.Thread(target=_make, daemon=True).start()
-            QTimer.singleShot(100, _build)
-        viewer.dims.events.ndisplay.connect(_lazy_3d, position="first")
+            meshes_made.append(made)
+        return meshes_made[0]
+    if not args.no_3d_prebuild and "z" in ds.variables:  # once the window is up; switched to only with --3d
+        QTimer.singleShot(3000, lambda: meshes_made or (log("3D: building the meshes in the background"),
+                                                        _make_meshes()))
+
+    def _lazy_3d(event=None):
+        if built[0] or viewer.dims.ndisplay != 3:
+            return
+        built[0] = True
+        cam = _camera(viewer)
+        view = (tuple(cam.center[-2:]), cam.zoom)  # still the 2D view: connected first
+        if not frames.ensure_loaded("z"):
+            log("3D: no z in the output, the 3D view stays flat")
+            _no_3d_view()
+            return
+        log("3D: building the 3D view")
+        t_build = time.time()
+        viewer.status = "Building the 3D view..."
+        if not note_timer:  # napari's own 2D/3D button: no note from the click
+            _overlay_note("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief")
+
+        made = _make_meshes()
+
+        def _build():
+            try:
+                meshes = made.get_nowait()
+            except queue.Empty:
+                QTimer.singleShot(100, _build)
+                return
+            try:
+                if isinstance(meshes, str):
+                    raise RuntimeError(meshes)
+                _build_3d(view, meshes)  # the layers, on the GUI thread
+                _overlay_note("Showing the 3D view")  # until switched
+                viewer.status = "Ready"
+                log(f"3D view ready in {time.time() - t_build:.0f} s", show=True)
+                if viewer.dims.ndisplay != 3:  # back on the map meanwhile: no switch to wait for
+                    _switched_3d()
+            except Exception:
+                import traceback
+                log(f"3D: building failed:\n{traceback.format_exc()}")
+                viewer.status = "Building the 3D view failed, see the log"
+                _overlay_note(None)
+                _no_3d_view()
+        QTimer.singleShot(100, _build)
+    viewer.dims.events.ndisplay.connect(_lazy_3d, position="first")
     time_control = TimeControl(frames.n_time, time_labels, on_frame_changed, on_stop=_on_play_stop)
     time_control_box[0] = time_control
     bind_dock("Playback", add_dock(time_control, name="Playback", area="left"))
