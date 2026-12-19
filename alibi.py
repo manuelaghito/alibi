@@ -4875,14 +4875,9 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                 # background thread below -- this closure only touches
                 # plain numpy arrays, no napari/Qt object from the worker
                 # thread.
+                # shown once this handler returns (no processEvents here: it handled the next mouse events
+                # inside napari's press handler, "EventEmitter loop detected")
                 QApplication.setOverrideCursor(Qt.WaitCursor)
-                # setOverrideCursor() only takes visual effect once Qt
-                # actually processes a paint/cursor event -- without
-                # forcing that now, the cursor can go unchanged on screen
-                # until something else happens to pump the event loop
-                # (e.g. the next mouse move), which may never happen while
-                # the user is just sitting still waiting.
-                QApplication.processEvents()
                 log("shift-click: resolving cell + ranking particles in background...")
 
                 def _do_rank(lon=lon, lat=lat, t_start=t_start, t_end=t_end,
