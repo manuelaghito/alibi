@@ -6007,6 +6007,16 @@ def _seafloor_mesh(depth, row, col, faces, m_per_unit):
 # 3D: Norkyst cells of a seafloor mesh (coarse or detail), ~5 points each (a sea cell 3 x 3 quads, a land cell
 # 2 triangles): ~2 M points, as many as a GL scene safely takes here
 SEAFLOOR_CELLS_3D = 400_000
+def _open_edges(faces):
+    """a triangle mesh's edges of one face only, as sorted (a, b) rows in order: unique on one int64 per
+    edge (np.unique over rows took ~0.5 s for a seafloor detail, this ~0.02 s)"""
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1).astype(np.int64)
+    n = int(edges.max()) + 1
+    key, count = np.unique(edges[:, 0] * n + edges[:, 1], return_counts=True)
+    key = key[count == 1]
+    return np.column_stack([key // n, key % n])
+
+
 def _skirt(depth, row, col, faces, i, j, coarse_index, coarse_depth):
     """a seafloor detail's mesh with a wall along its outer edge, down (or up) to the coarse seafloor's depth
     there (coarse_index's (step, i, j) and depths, a grid of rho points): no slit between the two, where one
@@ -6016,10 +6026,9 @@ def _skirt(depth, row, col, faces, i, j, coarse_index, coarse_depth):
     iu, ju = np.unique(c_i), np.unique(c_j)
     coarse_at = RegularGridInterpolator((iu, ju), np.asarray(coarse_depth, dtype=np.float64).reshape(len(iu), len(ju)),
                                         bounds_error=False, fill_value=None)
-    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
-    edges, count = np.unique(edges, axis=0, return_counts=True)
+    edges = _open_edges(faces)
     rim = np.isclose(i, i.min()) | np.isclose(i, i.max()) | np.isclose(j, j.min()) | np.isclose(j, j.max())
-    edges = edges[(count == 1) & rim[edges].all(axis=1)]
+    edges = edges[rim[edges].all(axis=1)]
     if not len(edges):
         return depth, row, col, faces
     ends = np.unique(edges)
@@ -6042,9 +6051,8 @@ def _land_skirt(height, row, col, faces, coast_m=1.5, slope=None):
     coast) down to sea level: no gap to see through where it meets another land mesh (the box's edge).
     slope (bool per point): such edges with both ends there lowered to 1 m instead, as at the coast: the
     relief slopes down to the flat land squares around it (a wall there shaded black)"""
-    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1)
-    edges, count = np.unique(edges, axis=0, return_counts=True)
-    edges = edges[(count == 1) & (np.asarray(height)[edges] > coast_m).all(axis=1)]
+    edges = _open_edges(faces)
+    edges = edges[(np.asarray(height)[edges] > coast_m).all(axis=1)]
     if slope is not None:
         down = slope[edges].all(axis=1)
         height = np.array(height, copy=True)
