@@ -4089,6 +4089,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
             set_shapes_data(path_layer, [], "path")
             with start_layer.events.data.blocker():
                 start_layer.data = np.empty((0, 2))
+            start_layer.metadata["rows"] = []
             state["path_rows"] = []
             state["start_rows"] = []
         else:
@@ -4166,6 +4167,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
                     start_layer.properties = {"label": np.array(labels, dtype=object)}
                 else:
                     start_layer.data = np.empty((0, 2))
+            start_layer.metadata["rows"] = start_rows  # the 3D view's stars, at their start depth
         refresh()  # colors for the current frame + star/path sizing, don't move time
         _request_neighbor_update()
 
@@ -6208,7 +6210,7 @@ def _meshes_3d(args, land_bounds, land):
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
               get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None,
               on_switched=None, particles_wanted=lambda: True, depth_tint=None, meshes=None, hidden_vectors=None,
-              selected_marker=None, get_selected_rows=lambda: ()):
+              selected_marker=None, get_selected_rows=lambda: (), starts=(), start_depth=None):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
     exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
@@ -6229,6 +6231,18 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                                     border_color="black", border_width=0.1, size=args.point_size,
                                     blending="translucent_no_depth")
     layers.extend([points3d, through3d, marker3d])
+    # the start positions (the selected particles' stars, all start positions) at their start depth, the same way;
+    # shown in 3D as their map layer is in 2D: [map layer, its rows, 3D layer, map data shown]
+    starts3d = []
+    for layer2d, get_rows in starts:
+        starts3d.append([layer2d, get_rows, napari.layers.Points(
+            np.empty((0, 3)), name=f"{layer2d.name} 3D", symbol=layer2d.current_symbol,
+            border_width=layer2d.current_border_width, border_width_is_relative=True,
+            properties={k: np.array([], dtype=object) for k in layer2d.properties},
+            text=({"string": "{label}", "size": 10, "color": "white", "anchor": "upper_left"}
+                  if "label" in layer2d.properties else None),
+            blending="translucent_no_depth", visible=False), None])
+    starts_in_3d = [False]
     points3d.events.visible.connect(lambda event: setattr(through3d, "visible", points3d.visible))
     # the map's trajectories (a Vectors layer, which napari fails to draw in 3D) and selected paths, at the
     # particles' depth: set_paths, set_tracks
@@ -6523,6 +6537,30 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                     layer.face_color = face
             layer.refresh()
         _put_marker()
+        _put_starts()
+
+    def _put_starts(changed=False):
+        for entry in starts3d:
+            layer2d, get_rows, layer3d, shown = entry
+            data2d = layer2d.data
+            if viewer.dims.ndisplay != 3 or (data2d is shown and not changed):
+                continue
+            entry[3] = data2d
+            rows = np.asarray(get_rows(), dtype=np.int64)
+            with layer3d.events.data.blocker():  # data and labels together (see start_layer in main())
+                if len(data2d) and len(rows) == len(data2d):
+                    z = np.asarray(start_depth(rows), dtype=np.float64)
+                    layer3d.data = np.column_stack([np.nan_to_num(z) / m_per_unit, np.asarray(data2d)[:, -2:]])
+                    layer3d.properties = layer2d.properties
+                    layer3d.size = np.asarray(layer2d.size)
+                    layer3d.face_color = np.asarray(layer2d.face_color)
+                    layer3d.border_color = np.asarray(layer2d.border_color)
+                else:
+                    layer3d.data = np.empty((0, 3))
+            layer3d.refresh()
+
+    for layer2d, *_ in starts3d:  # resized (the point-size control) without new data
+        layer2d.events.size.connect(lambda event=None: _put_starts(changed=True))
 
     def _put_marker(event=None):
         rows = get_selected_rows()
@@ -6604,7 +6642,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     def _points_on_top():
         """particles 3D drawn last, their faint copy (without the depth test) after them, the selected one's dot
         last"""
-        for layer in (points3d, through3d, marker3d):
+        for layer in (points3d, through3d, *(entry[2] for entry in starts3d), marker3d):
             if layer in viewer.layers and viewer.layers.index(layer) != len(viewer.layers) - 1:
                 viewer.layers.move(viewer.layers.index(layer), len(viewer.layers))
 
@@ -6630,12 +6668,23 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                         viewer.add_layer(layer)
                         if layer in (points3d, through3d, marker3d):
                             fixed_pixel_size(layer)
+                for layer2d, _, layer3d, _ in starts3d:
+                    if on and layer3d not in viewer.layers:
+                        viewer.add_layer(layer3d)
+                        fixed_pixel_size(layer3d)
+                    if on != starts_in_3d[0]:  # the map layer's visibility carried over, both ways
+                        if on:
+                            layer3d.visible, layer2d.visible = layer2d.visible, False
+                        else:
+                            layer2d.visible, layer3d.visible = layer3d.visible, False
+                starts_in_3d[0] = on
             if update_layers is not None:
                 update_layers()
             points_layer.visible = not on
             if selected_marker is not None:
                 selected_marker.visible = not on
             _put_marker()
+            _put_starts(changed=True)
             log(f"3D: switch, layers added and shown in {time.time() - t_switch:.1f} s")
             # the active layer is the shown particles: napari reads the active layer's value under the
             # mouse, and the hidden one's sizes are not kept up (an error at each mouse move)
@@ -9188,9 +9237,11 @@ def main():
     # point at that row's (NaN) t=0 position.
     all_has_seed, all_first_idx = viewer_io.first_positions(frames.lon, frames.lat)
 
+    def seed_rows_shown():
+        return np.nonzero(all_has_seed if frames.row_mask is None else all_has_seed & frames.row_mask)[0]
+
     def seed_layer_data():
-        has_seed = all_has_seed if frames.row_mask is None else all_has_seed & frames.row_mask
-        seed_rows = np.nonzero(has_seed)[0]
+        seed_rows = seed_rows_shown()
         first_idx = all_first_idx[seed_rows]
         return np.column_stack([frames.row_disp[seed_rows, first_idx], frames.col_disp[seed_rows, first_idx]])
 
@@ -10069,7 +10120,10 @@ def main():
                                    on_switched=_switched_3d,
                                    particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
                                    depth_tint=depth_tint, meshes=meshes, hidden_vectors=early_hidden,
-                                   selected_marker=selected_marker_layer, get_selected_rows=get_selected_rows)
+                                   selected_marker=selected_marker_layer, get_selected_rows=get_selected_rows,
+                                   starts=[(start_layer, lambda: start_layer.metadata.get("rows", [])),
+                                           (all_seeds_layer, seed_rows_shown)],
+                                   start_depth=lambda rows: frames.extra["z"][rows, all_first_idx[rows]])
         update_frame.after.append(view_3d[0])
         QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
         # only in 3D: on the way back to the map they are hidden while the map's are still hidden too
