@@ -6525,7 +6525,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     detail_timer.setSingleShot(True)
     detail_timer.setInterval(800)
     detail_timer.timeout.connect(lambda: _seafloor_detail(auto=True))
-    add_dock(panel, name="3D", area="left")
+    dock = add_dock(panel, name="3D", area="left")  # shown in 3D only
 
     def update(t_index):
         rows = np.asarray(get_current_rows())
@@ -6667,6 +6667,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     def _switch(on):
         if on != (viewer.dims.ndisplay == 3):
             return  # switched again meanwhile; that switch's own call does it
+        dock.setVisible(on)
         try:
             log(f"3D: switching to {'3D' if on else '2D'}")
             t_switch = time.time()
@@ -7039,7 +7040,7 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
     north_btn = QPushButton("North up")
     north_btn.setToolTip("Turn the globe so north points up, looking at the same place")
     row_layout.addWidget(north_btn)
-    add_dock(panel, name="Globe", area="left")
+    dock = add_dock(panel, name="Globe", area="left")  # shown in 3D only
 
     def _look_at(direction):
         """the camera towards the globe's centre from direction (display coordinates), north up"""
@@ -7087,6 +7088,7 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
         if on != (viewer.dims.ndisplay == 3) or on == shown[0]:
             return
         shown[0] = on
+        dock.setVisible(on)
         try:
             for layer in layers:  # added once, then only hidden: removing 3D layers crashed napari
                 layer.visible = on and (layer is not points3d or particles_wanted())
