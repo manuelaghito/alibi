@@ -1534,7 +1534,7 @@ def parse_args():
                         "convention, finer grid over a smaller region.")
     p.add_argument("--point-size", type=float, default=8.0,
                    help="Particle dot diameter in screen pixels (the same at any zoom). Default 8. "
-                        "Live-adjustable via the 'particles' layer's own point size slider in the GUI.")
+                        "Also the View panel's · and ● buttons beside Particles.")
     p.add_argument("--border-width", type=float, default=0.05,
                    help="Particle border thickness as a FRACTION of point size "
                         "(0-1, relative mode -- scales automatically with point "

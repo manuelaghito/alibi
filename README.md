@@ -144,7 +144,7 @@ positions instead of 57.
 | `--coarse-land DEG` | Coarse GSHHG land beyond the detailed land: a lon/lat box DEG degrees beyond the particles east and west, DEG/2 north and south, from 45 a circle around them; 0: none (default: the config's `coarse_around_deg`, 10) |
 | `--coastline` | `gshhg` (default) or `osm` coastline data, for the land backdrop and the equal-area grid |
 | `--projection` | `auto` (default: equal-area centred on the particles), `latlon`, or any pyproj CRS, e.g. `EPSG:3575` |
-| `--3d [EXAG]` | Start in the 3D view (the View panel's 2D button goes back to the map): particles and their trajectories at their depth, with land relief and the seafloor (ETOPO1, downloaded once; within Norkyst v3 and TOPAZ5 their own seafloor); depth exaggerated EXAG times (default 30, 10 with `--demo`; adjustable in the 3D panel); without it, built at the first press of the View panel's 3D button (or napari's 2D/3D button) |
+| `--3d [EXAG]` | Start in the 3D view (the View panel's 2D button goes back to the map): particles and their trajectories at their depth, with land relief and the seafloor (ETOPO1, downloaded once; within Norkyst v3 and TOPAZ5 their own seafloor); depth exaggerated EXAG times (default 30, 10 with `--demo`; adjustable in the 3D panel); without it, built in the background at start and shown with the View panel's 3D button (or napari's 2D/3D button) |
 | `--no-3d-prebuild` | Don't build the 3D view in the background at start; it is built at the first switch to 3D instead |
 | `--show-osm`, `--show-reader-coverage` | OSM coastline contour; outline of each reader's coverage |
 | `--show-bathymetry` | Seafloor depth (`--grid norkyst`) |
@@ -155,7 +155,7 @@ positions instead of 57.
 |------|---------|
 | `--passing-bounds LATMIN LATMAX LONMIN LONMAX` | Only particles that pass through this box at some time |
 | `--start-bounds LATMIN LATMAX LONMIN LONMAX` | Only particles that start in this box |
-| `--point-size`, `--border-width` | Particle dots (also adjustable in the layer controls) |
+| `--point-size`, `--border-width` | Particle dots (also the View panel's · and ● buttons beside Particles) |
 | `--max-particles-playing`, `--play-visible-only` | Thin the particles drawn while playing (default 50,000); or draw only those in view |
 | `--verbose-log` | A line in the log for each frame and click too (large while playing) |
 | `--debug` | Every log line in the terminal too, and errors with napari's full tracebacks (by default: progress notes and one line per error; all in the log) |
@@ -163,7 +163,10 @@ positions instead of 57.
 
 The **Filter** panel does the same live: filters on variables, a line each and all
 to match (a depth band is z, e.g. `-20--10`), and Start and Target boxes or polygons drawn with
-the mouse. The View panel's Trajectories button draws the paths of the filtered particles.
+the mouse. The View panel's Trajectories button draws the paths of the filtered particles (─ and ━ beside it: thinner, thicker).
+The **Color by** panel colours the particles by a variable; its "log" box puts a variable from 0 (age) on three
+decades below its largest value, one never positive (z) on its magnitude, one of both signs (velocities) on a
+log scale on each side of 0.
 
 ## Mouse and keys
 
@@ -230,7 +233,7 @@ they brought to it, over the whole run or only the period shown (`--rank-window`
 Ctrl+Shift+click gives the other one). For models with a `specie` variable
 (ChemicalDrift), a particle's mass is in one phase at a time, so the ranking counts only
 the steps in the phase of the visible layer: sediment when the sediment layer is shown,
-else water. The panel's header says which.
+else water. The panel's header says which. The cell is outlined on the map, labelled with that time window.
 
 ## Particle velocity arrows
 
@@ -291,8 +294,8 @@ login screen): there a crash does not end the session, and the 3D view draws mor
 
 ## Tests
 
-Unit tests of the data side (concentration maps, `--every`, the cache) on small synthetic runs, no data or
-network needed: `conda install -c conda-forge pytest`, then `python -m pytest` in the alibi folder.
+Unit tests of the data side (concentration maps and their cache, built in a separate process too, `--every`,
+the transect, the 3D click) on small synthetic runs, no data or network needed: `conda install -c conda-forge pytest`, then `python -m pytest` in the alibi folder.
 
 ## License
 
