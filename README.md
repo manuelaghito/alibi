@@ -26,7 +26,7 @@ python alibi.py --demo                 # a small synthetic run: no data needed
 python alibi.py /path/to/opendrift_output.nc
 ```
 
-To update: `git pull && conda env update -f environment.yml --prune`. If something then behaves oddly,
+To update: `git pull && conda env update -f environment.yml`. If something then behaves oddly,
 make the environment again: `conda env remove -n alibi`, then `conda env create -f environment.yml`.
 
 Optional: `opendrift` (species names of older ChemicalDrift files), `psutil` (memory check without
