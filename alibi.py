@@ -10764,6 +10764,10 @@ def main():
 
         def eventFilter(self, obj, event):
             kind = event.type()
+            if obj is not viewer.window._qt_window:  # the map's area: ▶ on its edge, once it has moved there
+                if kind in (QEvent.Resize, QEvent.Move) and show_left.isVisible():
+                    QTimer.singleShot(0, _place_show_left)
+                return False
             if kind == QEvent.MouseButtonPress:
                 # Qt shows the split cursor over the docks' splitter; the left one is in the window's left half
                 self.dragging = (obj.cursor().shape() == Qt.SplitHCursor and event.button() == Qt.LeftButton
@@ -10783,6 +10787,7 @@ def main():
 
     _collapse_left = _CollapseLeft(view_control)
     viewer.window._qt_window.installEventFilter(_collapse_left)
+    viewer.window._qt_window.centralWidget().installEventFilter(_collapse_left)
 
     class _ZenKeys(QObject):
         """F11 in and out of Zen, Esc out; in Zen Space plays and pauses. Not while typing in a field.
