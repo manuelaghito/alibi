@@ -4606,13 +4606,49 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         if previous is not None and previous != var and previous not in ("z", "mass", "specie"):
             frames.release(previous)
         frames.streamed = None
-        if var is not None:
-            state["color_by_loaded"] = None if var in frames.extra else var
-            frames.load_or_stream(var)
-        state["color_by"] = var
         state["color_by_log"] = log_scale
         state["color_by_colormap"] = colormap
+        state["color_by_wanted"] = var
+        if var is None or (var in state["color_by_range_cache"] and var in frames.extra):
+            state["color_by"] = var
+            refresh()
+            return
+        # loading it and its range over every particle and time take a while on a large run: on a thread, the
+        # fixed colours meanwhile
+        state["color_by"] = None
         refresh()
+        state["color_by_jobs"] = state.get("color_by_jobs", 0) + 1
+        if set_color_by.on_busy:
+            set_color_by.on_busy(True)
+        done = queue.Queue()
+
+        def work():
+            try:
+                loaded = var in frames.extra
+                frames.load_or_stream(var)
+                _color_by_range(var)
+                done.put(loaded)
+            except Exception as err:
+                done.put(err)
+        threading.Thread(target=work, daemon=True).start()
+
+        def ready():
+            try:
+                loaded = done.get_nowait()
+            except queue.Empty:
+                QTimer.singleShot(100, ready)
+                return
+            state["color_by_jobs"] -= 1
+            if set_color_by.on_busy and not state["color_by_jobs"]:
+                set_color_by.on_busy(False)
+            if isinstance(loaded, Exception):
+                log(f"Color by {var}: failed ({type(loaded).__name__}: {loaded})", show=True)
+                return
+            state["color_by_loaded"] = None if loaded else var
+            if state["color_by_wanted"] == var:  # not picked another meanwhile
+                state["color_by"] = var
+                refresh()
+        ready()
 
     def set_filter_by(lines):
         """Show only particles whose variables at the shown time match every (var, text) line
@@ -4630,6 +4666,7 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         refresh()
 
     set_color_by.set_filter = set_filter_by
+    set_color_by.on_busy = None  # called with True while a variable loads, False once it is there
     set_color_by.get_filter = lambda: state["filter"]
     set_color_by.value_range = lambda var: (frames.ensure_loaded(var), _color_by_range(var))[1]
     # Color by's colours of any particles at t_index, whether the map draws them or not; None without it
@@ -10781,6 +10818,7 @@ def main():
     # (see set_color_by's frames.ensure_loaded call).
     color_by_control = ColorByControl(extra_vars, set_color_by)
     bind_dock("Color by", add_dock(color_by_control, name="Color by", area="left", visible=False))
+    set_color_by.on_busy = lambda on: view_control.busy("Color by", on)
     filter_by_control = FilterByControl(extra_vars, set_color_by.set_filter, set_color_by.value_range)
     for upd in (update_concentration, *extra_conc_updates):
         upd.particle_filter = lambda: (frames.row_mask, set_color_by.get_filter())
