@@ -3648,6 +3648,7 @@ HIGHLIGHT_BORDER_ALPHA = 1.0                      # selected particle's border: 
 UNSELECTED_RGBA = (0.0, 0.0, 0.0, 0.35)           # single mode: everyone but the selected one
 UNSELECTED_SIZE_SCALE = 0.35
 GROUP_PRIMARY_SIZE_SCALE = 1.15                   # group mode: rank #1 particle dot (size only -- see _sizes)
+START_STAR_SCALE = 1.8  # the seed star, this many times a particle's size (a star fills less of its size than a dot)
 GROUP_SECONDARY_SIZE_SCALE = 0.55                 # group mode: ranks #2+ particle dot (size only)
 GROUP_SECONDARY_COLOR_SCALE = 0.35                # group mode: ranks #2+ BORDER color, RGB multiplied toward black
 GROUP_RANKED_FACE_COLOR = (1.0, 0.0, 0.0, 1.0)    # group mode: every ranked particle's dot, uniformly (requested
@@ -4511,9 +4512,9 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
                 sizes = np.full(len(start_layer.data), base_size * GROUP_SECONDARY_SIZE_SCALE)
                 if primary_row in start_rows:
                     sizes[start_rows.index(primary_row)] = base_size * GROUP_PRIMARY_SIZE_SCALE
-                start_layer.size = sizes
+                start_layer.size = sizes * START_STAR_SCALE
             else:
-                start_layer.size = np.full(len(start_layer.data), base_size)
+                start_layer.size = np.full(len(start_layer.data), base_size * START_STAR_SCALE)
 
         if len(selected_marker_layer.data) > 0:
             selected_marker_layer.size = np.full(len(selected_marker_layer.data), base_size)
