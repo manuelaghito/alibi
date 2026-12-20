@@ -5926,9 +5926,10 @@ def rank_particles_for_cell(lon, lat, mass, times, cell_index, t_start, t_end, *
     if len(candidate_rows) == 0:
         return []
 
-    lon_w = lon[candidate_rows][:, t_sel]
-    lat_w = lat[candidate_rows][:, t_sel]
-    mass_w = (mass(candidate_rows) if callable(mass) else mass[candidate_rows])[:, t_sel]
+    # only the window's times (a compact Ragged run built every output time of each row first: minutes)
+    window = np.ix_(candidate_rows, t_sel)
+    lon_w, lat_w = lon[window], lat[window]
+    mass_w = mass(candidate_rows)[:, t_sel] if callable(mass) else mass[window]
     finite = np.isfinite(lon_w) & np.isfinite(lat_w) & np.isfinite(mass_w) & (mass_w > 0)
     # Same per-timestep lat/lon pre-filter as before, now on top of the
     # (already much smaller) candidate set -- still worth keeping since a
@@ -5944,7 +5945,7 @@ def rank_particles_for_cell(lon, lat, mass, times, cell_index, t_start, t_end, *
     # relevant (water- or sediment-phase) concentration sum ever reaches
     # the ranking below.
     if specie is not None and is_sediment_specie is not None and want_sediment is not None:
-        specie_w = (specie(candidate_rows) if callable(specie) else specie[candidate_rows])[:, t_sel]
+        specie_w = specie(candidate_rows)[:, t_sel] if callable(specie) else specie[window]
         specie_finite = np.isfinite(specie_w)
         specie_idx = np.where(specie_finite, specie_w, 0).astype(int)
         specie_match = is_sediment_specie[specie_idx] == want_sediment
