@@ -704,7 +704,7 @@ def sprite_markers(viewer, points_layer):
     """Particles drawn as a small picture (sprite), in a screen-sized image layer on top of the particles,
     redrawn when they or the camera change (napari has no image markers); size in its own panel"""
     import urllib.request
-    from qtpy.QtGui import QImage
+    from qtpy.QtGui import QImage, QPainter
     path = Path(viewer_io.GRID_CACHE_DIR).expanduser() / "sprite.img"
     try:
         if not path.exists():
@@ -745,19 +745,20 @@ def sprite_markers(viewer, points_layer):
         if camera.zoom <= 0 or h < 2 or w < 2:
             return
         top_left = np.array(camera.center[-2:]) - np.array([h, w]) / 2 / camera.zoom
-        image = np.zeros((h, w, 4), np.uint8)
         pts = np.asarray(points_layer.data)[:, -2:] if points_layer.visible else np.empty((0, 2))
         ref_zoom[0] = ref_zoom[0] or camera.zoom
         px = int(np.clip(round(size.value() * camera.zoom / ref_zoom[0]), 2, 1024))
         screen = np.rint((pts - top_left) * camera.zoom).astype(int) - px // 2
         screen = screen[(screen[:, 0] > -px) & (screen[:, 0] < h) & (screen[:, 1] > -px) & (screen[:, 1] < w)]
-        icon = _sized(px)
-        for r, c in screen[:5000]:
-            r0, c0, r1, c1 = max(r, 0), max(c, 0), min(r + px, h), min(c + px, w)
-            patch = icon[r0 - r:r1 - r, c0 - c:c1 - c]
-            keep = patch[..., 3] > 0
-            image[r0:r1, c0:c1][keep] = patch[keep]
-        layer.data = image
+        icon = np.ascontiguousarray(_sized(px)[..., [2, 1, 0, 3]])  # BGRA: QImage's ARGB32 in memory
+        qicon = QImage(icon.data, px, px, 4 * px, QImage.Format_ARGB32)
+        canvas_image = QImage(w, h, QImage.Format_ARGB32)
+        canvas_image.fill(0)
+        painter = QPainter(canvas_image)  # Qt copies the pictures, far faster than numpy per particle
+        for r, c in screen[:5000].tolist():
+            painter.drawImage(c, r, qicon)
+        painter.end()
+        layer.data = np.frombuffer(canvas_image.constBits(), np.uint8).reshape(h, w, 4)[..., [2, 1, 0, 3]]
         layer.scale = (1 / camera.zoom, 1 / camera.zoom)
         layer.translate = tuple(top_left)
 
@@ -8208,6 +8209,8 @@ def main():
     viewer_io.COASTLINE = args.coastline
     LAND_LAYER_NAMES["gshhg"] = f"land ({viewer_io.COASTLINE_NAMES[args.coastline]})"
     args.max_particles_playing = args.max_particles_playing or None  # 0: no cap
+    if args.sprite:  # each picture is drawn on the CPU
+        args.max_particles_playing = min(args.max_particles_playing or 1000, 1000)
     CONC_SCALE["log"] = args.conc_scale == "log"
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     log_path = args.log_file or Path("alibi_logs") / f"alibi_{stamp}.log"
