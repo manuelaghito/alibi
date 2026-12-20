@@ -6716,7 +6716,9 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                 layer.visible = False
                 hidden_vectors.append(layer)
     viewer.dims.events.ndisplay.connect(_vectors_off_first, position="first")
-    topaz_shown = [True]  # the TOPAZ land layer's visibility in 2D
+    # in 3D only the land the relief was made for: a finer coastline's does not meet the relief's coast
+    own_land = f"land ({viewer_io.COASTLINE_NAMES[args.coastline]})" if land == "gshhg" else LAND_LAYER_NAMES[land]
+    land_shown = {}  # the land layers' visibility in 2D, while in 3D
     land_colormaps = {}  # the land layers' 2D colormaps while in 3D
     land_heights = {}  # their points' nearest relief heights, for the 3D colours
 
@@ -6823,18 +6825,22 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                     if layer in viewer.layers:
                         layer.visible = True
                 hidden_vectors.clear()
-            # the flat TOPAZ land (outside Norkyst) is in the land relief in 3D
-            if "land (TOPAZ5 beyond Norkyst)" in viewer.layers:
-                topaz_land = viewer.layers["land (TOPAZ5 beyond Norkyst)"]
-                if on:
-                    topaz_shown[0] = topaz_land.visible
-                    topaz_land.visible = False
-                else:
-                    topaz_land.visible = topaz_shown[0]
-            # the other flat land in the relief's colours in 3D (its nearest point's), its own in 2D
+            # (the flat TOPAZ land outside Norkyst is in the land relief)
+            if on:
+                for layer in viewer.layers:
+                    if (isinstance(layer, napari.layers.Surface) and layer.name.startswith("land (")
+                            and layer.name != COARSE_LAND_NAME):
+                        land_shown[layer.name] = layer.visible
+                        layer.visible = layer.name == own_land
+            else:
+                for name, shown in land_shown.items():
+                    if name in viewer.layers:
+                        viewer.layers[name].visible = shown
+                land_shown.clear()
+            # the flat land shown in the relief's colours in 3D (its nearest point's), its own in 2D
             for layer in [layer for layer in viewer.layers if isinstance(layer, napari.layers.Surface)
                           and layer.name.startswith("land (") and layer.name != "land (TOPAZ5 beyond Norkyst)"]:
-                if on and layer.name not in land_colormaps:
+                if on and layer.visible and layer.name not in land_colormaps:
                     land_colormaps[layer.name] = (layer.colormap, layer.shading, tuple(layer.contrast_limits),
                                                   layer.vertex_values)
                     if relief is not None:  # each point the colour of the relief's nearest point
