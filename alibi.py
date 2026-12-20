@@ -6481,13 +6481,14 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     detail_btn = QCheckBox("seafloor detail")
     detail_btn.setToolTip("On: the seafloor in view at Norkyst's full resolution (800 m), made again when the view "
                           "stops moving, zoomed in enough (GNOME Shell on Wayland has crashed while zooming with "
-                          "it, and without alibi too: switch it off if it happens again). Off: the coarse one")
+                          "it, and without alibi too: off by default there). Off: the coarse one")
     # at 800 m too when the coarse one is the smooth grid, not the coast mesh (whose i/j are fractions)
     coarse_is_coast = coarse_index is not None and bool(np.any(np.mod(coarse_index[1], 1) != 0))
     detail_btn.setEnabled(sea_grid is not None and (coarse_index[0] > 1 or not coarse_is_coast))
     if sea_grid is not None and coarse_index[0] == 1 and coarse_is_coast:
         detail_btn.setToolTip("The seafloor is already at Norkyst's full resolution (800 m)")
-    detail_btn.setChecked(False)  # GNOME Shell (Wayland) crashed the second a detail was shown, 3 times
+    # GNOME Shell (Wayland) crashed the second a detail was shown, 3 times
+    detail_btn.setChecked(detail_btn.isEnabled() and os.environ.get("XDG_SESSION_TYPE") != "wayland")
     detail_btn.toggled.connect(lambda on: _seafloor_detail() if on else _detail_off())
     row_layout.addWidget(detail_btn)
     detail_state = {"busy": False, "again": False, "bounds": None, "step": None}
