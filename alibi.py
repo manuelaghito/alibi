@@ -9430,6 +9430,9 @@ def main():
     # (confirmed symptom: clicking particles stopped working right after
     # the path-line feature was added).
     viewer.layers.selection.active = points_layer
+    # and so it stays: napari makes each added layer the active one (e.g. the concentration maps' layers, after
+    # Compute), and clicks go to the active layer only; drawing on a layer makes it active by itself
+    viewer.layers._activate_on_insert = False
 
     # Box, not a plain name, because make_selection_state's returned
     # update_frame(0) (called further down, via TimeControl's own
