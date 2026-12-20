@@ -63,3 +63,12 @@ def test_error_in_the_child(tmp_path):
         viewer_io.build_concentration_mesh_stack_in_process(
             lon, lat, z, mass[:, :3], specie, times, species, period="daily", grid="auto",
             out_path=str(tmp_path / "c.npz"))
+
+
+def test_child_killed(tmp_path, monkeypatch):
+    import signal
+    monkeypatch.setattr(viewer_io, "build_concentration_mesh_stack",
+                        lambda *a, **k: os.kill(os.getpid(), signal.SIGKILL))  # as the system's out-of-memory killer
+    with pytest.raises(RuntimeError, match="killed by SIGKILL, most likely by the system for lack of memory"):
+        viewer_io.build_concentration_mesh_stack_in_process(*inputs(), period="daily", grid="auto",
+                                                            out_path=str(tmp_path / "c.npz"))

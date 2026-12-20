@@ -1059,11 +1059,20 @@ def finite_extent(a, b) -> tuple | None:
             float(min(p[2] for p in parts)), float(max(p[3] for p in parts)))
 
 
-def finite_positions(lon, lat) -> tuple:
-    """(lon, lat) of every finite position, flat"""
-    lon_v, lat_v = flat_values(lon), flat_values(lat)
-    seen = np.isfinite(lon_v) & np.isfinite(lat_v)
-    return lon_v[seen], lat_v[seen]
+class FinitePositions:
+    """every finite (lon, lat) position, read in parts: all of them at once (and projected, in float64) took
+    15 GB on a run of 577 million positions"""
+
+    def __init__(self, lon, lat, step=5_000_000):
+        self.lon, self.lat, self.step = flat_values(lon).reshape(-1), flat_values(lat).reshape(-1), step
+
+    def parts(self):
+        """(lon, lat) of the finite positions, a part at a time"""
+        for i in range(0, len(self.lon), self.step):
+            x, y = self.lon[i:i + self.step], self.lat[i:i + self.step]
+            seen = np.isfinite(x) & np.isfinite(y)
+            if seen.any():
+                yield x[seen], y[seen]
 
 
 def first_positions(lon, lat) -> tuple:
@@ -3999,8 +4008,8 @@ def _auto_grid_arrays(bounds: tuple, res_m: float = None, visited=None, cells_ac
     bounds, so every cell has the same area (latlon: cells of equal size in
     degrees, see _auto_grid_edges). res_m None: ~250 cells across
     the longer side. Land from roaring_landmask when installed; depth
-    unknown (inf: a depth band's volume is its full thickness). visited:
-    (lon, lat) of particle positions; their cells count as sea, so particles
+    unknown (inf: a depth band's volume is its full thickness). visited (FinitePositions):
+    the particles' positions; their cells count as sea, so particles
     in a coastal cell whose centre is on land are not lost."""
     transformer, x_edges, y_edges = _auto_grid_edges(bounds, res_m, cells_across, latlon)
     x = (x_edges[:-1] + x_edges[1:]) / 2
@@ -4022,9 +4031,9 @@ def _auto_grid_arrays(bounds: tuple, res_m: float = None, visited=None, cells_ac
         sea_mask = on_map.copy()
         sea_mask[on_map] = ~land_at(lon_c, lat_c)
         if visited is not None:
-            vx, vy = transformer.transform(*visited)
-            hits, _, _ = np.histogram2d(vy, vx, bins=(y_edges, x_edges))
-            sea_mask |= (hits > 0) & on_map
+            for part in visited.parts():
+                vx, vy = transformer.transform(*part)
+                sea_mask |= (np.histogram2d(vy, vx, bins=(y_edges, x_edges))[0] > 0) & on_map
         if not sea_mask.any() and visited is not None:  # e.g. a lake missing from GSHHG
             print("auto grid: the land mask has no sea here, not using it", flush=True)
             sea_mask[:] = True
@@ -4058,10 +4067,10 @@ def _build_model_grid_mesh_geometry(source: str, bounds: tuple = None, visited=N
     x_c, y_c = transformer.transform(g["lon"], g["lat"])
     keep = g["sea"].copy()
     if visited is not None:
-        vx, vy = transformer.transform(*visited)
-        dist, idx = cKDTree(np.column_stack([x_c.ravel(), y_c.ravel()])).query(np.column_stack([vx, vy]))
-        hit = idx[dist <= 0.75 * np.sqrt(area.ravel()[idx])]
-        keep.ravel()[np.unique(hit)] = True
+        tree = cKDTree(np.column_stack([x_c.ravel(), y_c.ravel()]))
+        for part in visited.parts():
+            dist, idx = tree.query(np.column_stack(transformer.transform(*part)))
+            keep.ravel()[np.unique(idx[dist <= 0.75 * np.sqrt(area.ravel()[idx])])] = True
     jj, ii = np.nonzero(keep)
     ncell = len(jj)
     lat_v = np.stack([g["lat_corner"][c][jj, ii] for c in corners], axis=1).ravel()
@@ -4484,7 +4493,7 @@ def stack_mesh_geometry(lon, lat, *, bounds=None, margin_deg=0.0, edge_crop_cell
     if grid in ("auto", "latlon", "model"):
         if bounds is None:
             bounds = auto_grid_bounds(lon, lat)
-        visited = finite_positions(lon, lat)
+        visited = FinitePositions(lon, lat)
     geo_key = (grid, tuple(bounds) if bounds is not None else None, margin_deg, edge_crop_cells, res_m, source,
                id(lon), lon.shape)
     if _GEO_CACHE and _GEO_CACHE[0][0] == geo_key:
@@ -5181,6 +5190,18 @@ def _stacks_from_files(out):
     return tuple(np.load(a[1], mmap_mode="r") if isinstance(a, tuple) and a[:1] == ("file",) else a for a in out)
 
 
+def _child_ended(status) -> RuntimeError:
+    """the error for a concentration process that ended without a result, from its wait status"""
+    import signal
+    if os.WIFSIGNALED(status):
+        sig = os.WTERMSIG(status)
+        how = f"was killed by {signal.Signals(sig).name}" + (
+            ", most likely by the system for lack of memory" if sig == signal.SIGKILL else "")
+    else:
+        how = f"exited with code {os.WEXITSTATUS(status)}"
+    return RuntimeError(f"the concentration process ended without a result: it {how}")
+
+
 class _PipeWriter:
     """a child's stdout: its lines printed by the parent"""
     def __init__(self, conn):
@@ -5251,14 +5272,17 @@ def build_concentration_mesh_stack_in_process(*args, progress=None, check=None, 
             if not here.poll(0.25):
                 if progress is not None:
                     progress(*last)  # Aborted when the user has aborted meanwhile
-                if os.waitpid(pid, os.WNOHANG)[0]:
+                ended, status = os.waitpid(pid, os.WNOHANG)
+                if ended:
                     pid = None
-                    raise RuntimeError("the concentration process ended without a result (out of memory?)")
+                    raise _child_ended(status)
                 continue
             try:
                 msg = here.recv()
             except EOFError:
-                raise RuntimeError("the concentration process ended without a result (out of memory?)") from None
+                status = os.waitpid(pid, 0)[1]
+                pid = None
+                raise _child_ended(status) from None
             if msg[0] == "progress":
                 last = msg[1:]
                 if progress is not None:
@@ -5785,7 +5809,7 @@ def _mesh_lookup(bounds=None, margin_deg=0.0, edge_crop_cells=0):
         lon, lat = _CELL_GRID["lon"], _CELL_GRID["lat"]
         if bounds is None:
             bounds = auto_grid_bounds(lon, lat)
-        visited = finite_positions(lon, lat)
+        visited = FinitePositions(lon, lat)
     geo = build_concentration_mesh_geometry(bounds, margin_deg, edge_crop_cells=edge_crop_cells, grid=grid,
                                             res_m=_CELL_GRID.get("res_m"), visited=visited,
                                             source=_CELL_GRID.get("source"))
