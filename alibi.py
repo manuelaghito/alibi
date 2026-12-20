@@ -6837,7 +6837,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                     land_colormaps[layer.name] = (layer.colormap, layer.shading, tuple(layer.contrast_limits),
                                                   layer.vertex_values)
                     if relief is not None:  # each point the colour of the relief's nearest point
-                        if layer.name not in land_heights:
+                        if len(land_heights.get(layer.name, ())) != len(layer.data[0]):  # new, or remade (coarse land)
                             from scipy.spatial import cKDTree
                             r_verts = np.asarray(relief.data[0])
                             _, near = cKDTree(r_verts[:, 1:3]).query(np.asarray(layer.data[0])[:, -2:])
