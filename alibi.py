@@ -797,14 +797,16 @@ def sprite_markers(viewer, points_layer):
 
 def list_when_used(viewer, layer, below=None, on_listed=None):
     """Keep a helper layer (made with napari.layers.X, not viewer.add_X) out of the layer list
-    until it first has data; then add it, under the layer named `below` if given, else on top,
-    and call on_listed(layer). Returns the layer; list_when_used.now(layer) adds it at once
-    (e.g. a Shapes layer about to be drawn on)."""
+    until it first has data; then add it, under the layer named `below` (or the first listed of
+    several names) if given, else on top, and call on_listed(layer). Returns the layer;
+    list_when_used.now(layer) adds it at once (e.g. a Shapes layer about to be drawn on)."""
     def _list(*_):
         if layer in viewer.layers:
             return
-        if below is not None and below in viewer.layers:
-            viewer.layers.insert(viewer.layers.index(below), layer)
+        under = next((name for name in ([below] if isinstance(below, str) else below or [])
+                      if name in viewer.layers), None)
+        if under is not None:
+            viewer.layers.insert(viewer.layers.index(under), layer)
         else:
             viewer.layers.append(layer)
         if on_listed is not None:
@@ -10672,7 +10674,7 @@ def main():
     many_paths_layer = list_when_used(viewer, keep_screen_width(viewer, napari.layers.Vectors(
         np.empty((0, 2, 2)), name="filtered trajectories", edge_color=PATH_2D_RGBA,
         vector_style="line",
-    ), 1.0))
+    ), 1.0), below=("selected path", "particles"))
 
     paths_index = [None]  # (rows, output times, kept segments) of the trajectories shown
     paths_info = {}  # n, n_all, step (output times between points, map), step_3d (3D when coarser), for the canvas
