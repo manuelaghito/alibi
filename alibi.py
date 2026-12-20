@@ -6066,31 +6066,6 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
             sediment_layer, get_cell_value, None, None, None)
 
 
-DEPTH_LINE_LEVELS = (10, 20, 50, 100, 200, 300, 500, 1000, 2000, 3000, 4000, 5000)  # m, the map's depth lines
-
-
-def _depth_lines(row, col, depth, faces, deep):
-    """the map's depth lines on a seafloor mesh: (segments (n, 2, 2) as napari Vectors, their colours, the
-    depths drawn); dark over the light shallow blue, light over the dark deep blue"""
-    from matplotlib.figure import Figure
-    levels = [v for v in DEPTH_LINE_LEVELS if v < np.nanmax(depth)]
-    if not levels:
-        return np.empty((0, 2, 2)), np.empty((0, 4)), []
-    contours = Figure().add_subplot().tricontour(col, row, faces, depth, levels=levels)
-    segments, colors = [], []
-    for level, path in zip(levels, contours.get_paths()):
-        dark = (min(level / deep, 1.0)) ** SEA_DEPTH_GAMMA < 0.5
-        for line in path.to_polygons(closed_only=False):
-            if len(line) < 2:
-                continue
-            line = line[:, ::-1]  # (col, row) -> (row, col)
-            segments.append(np.stack([line[:-1], np.diff(line, axis=0)], axis=1))
-            colors.append(np.tile([0.1, 0.15, 0.25, 0.7] if dark else [0.85, 0.9, 0.95, 0.6], (len(line) - 1, 1)))
-    if not segments:
-        return np.empty((0, 2, 2)), np.empty((0, 4)), levels
-    return np.concatenate(segments), np.concatenate(colors), levels
-
-
 def _seafloor_mesh(depth, row, col, faces, m_per_unit):
     """Surface data of a seafloor (depth 0 on land), its land 2 m down: the land layers at sea level are
     drawn over it, and where their coast differs from the model's the gap is shallow sea, not a hole"""
@@ -6101,16 +6076,6 @@ def _seafloor_mesh(depth, row, col, faces, m_per_unit):
 # 3D: Norkyst cells of a seafloor mesh (coarse or detail), ~5 points each (a sea cell 3 x 3 quads, a land cell
 # 2 triangles): ~2 M points, as many as a GL scene safely takes here
 SEAFLOOR_CELLS_3D = 400_000
-def _open_edges(faces):
-    """a triangle mesh's edges of one face only, as sorted (a, b) rows in order: unique on one int64 per
-    edge (np.unique over rows took ~0.5 s for a seafloor detail, this ~0.02 s)"""
-    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1).astype(np.int64)
-    n = int(edges.max(initial=0)) + 1
-    key, count = np.unique(edges[:, 0] * n + edges[:, 1], return_counts=True)
-    key = key[count == 1]
-    return np.column_stack([key // n, key % n])
-
-
 def _skirt(depth, row, col, faces, i, j, coarse_index, coarse_depth):
     """a seafloor detail's mesh with a wall along its outer edge, down (or up) to the coarse seafloor's depth
     there (coarse_index's (step, i, j) and depths, a grid of rho points): no slit between the two, where one
@@ -6120,7 +6085,7 @@ def _skirt(depth, row, col, faces, i, j, coarse_index, coarse_depth):
     iu, ju = np.unique(c_i), np.unique(c_j)
     coarse_at = RegularGridInterpolator((iu, ju), np.asarray(coarse_depth, dtype=np.float64).reshape(len(iu), len(ju)),
                                         bounds_error=False, fill_value=None)
-    edges = _open_edges(faces)
+    edges = viewer_io.open_edges(faces)
     rim = np.isclose(i, i.min()) | np.isclose(i, i.max()) | np.isclose(j, j.min()) | np.isclose(j, j.max())
     edges = edges[rim[edges].all(axis=1)]
     if not len(edges):
@@ -6145,7 +6110,7 @@ def _land_skirt(height, row, col, faces, coast_m=1.5, slope=None):
     coast) down to sea level: no gap to see through where it meets another land mesh (the box's edge).
     slope (bool per point): such edges with both ends there lowered to 1 m instead, as at the coast: the
     relief slopes down to the flat land squares around it (a wall there shaded black)"""
-    edges = _open_edges(faces)
+    edges = viewer_io.open_edges(faces)
     edges = edges[(np.asarray(height)[edges] > coast_m).all(axis=1)]
     if slope is not None:
         down = slope[edges].all(axis=1)
@@ -10434,9 +10399,8 @@ def main():
         wet = depth > 0
         e_row, e_col = to_display_xy(e_lon, e_lat, projection)
         # all of it under Norkyst (no gap at Norkyst's edge); its depth lines only beyond Norkyst's sea
-        near, _ = cKDTree(np.column_stack([row[wet], col[wet]])).query(np.column_stack([e_row, e_col]),
-                                                                        distance_upper_bound=reach / 2)
-        beyond = e_faces[(~np.isfinite(near))[e_faces].any(axis=1)]
+        beyond = viewer_io.faces_beyond(np.column_stack([row[wet], col[wet]]), np.column_stack([e_row, e_col]),
+                                        e_faces, reach / 2)
         if len(beyond):
             seafloor_parts.append((*part(e_lon, e_lat, e_depth, e_faces)[:6], beyond))
             source += ", ETOPO1 beyond"
@@ -10492,7 +10456,8 @@ def main():
                 _seafloor_visible()
                 return
             deep = seafloor_2d[0].contrast_limits[1]
-            threading.Thread(target=lambda: made.put([_depth_lines(*p[:3], p[6], deep) for p in seafloor_parts]),
+            threading.Thread(target=lambda: made.put([viewer_io.depth_lines(*p[:3], p[6], deep, SEA_DEPTH_GAMMA)
+                                                      for p in seafloor_parts]),
                              daemon=True).start()
             _add_lines()
 

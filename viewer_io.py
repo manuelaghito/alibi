@@ -2730,6 +2730,50 @@ def build_seafloor_surface(bounds: tuple = None, *, margin_deg: float = 0.0, max
     return out
 
 
+def open_edges(faces) -> np.ndarray:
+    """a triangle mesh's edges of one face only, as sorted (a, b) rows in order: unique on one int64 per
+    edge (np.unique over rows took ~0.5 s for a seafloor detail, this ~0.02 s)"""
+    edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1).astype(np.int64)
+    n = int(edges.max(initial=0)) + 1
+    key, count = np.unique(edges[:, 0] * n + edges[:, 1], return_counts=True)
+    key = key[count == 1]
+    return np.column_stack([key // n, key % n])
+
+
+DEPTH_LINE_LEVELS = (10, 20, 50, 100, 200, 300, 500, 1000, 2000, 3000, 4000, 5000)  # m, the map's depth lines
+
+
+def depth_lines(row, col, depth, faces, deep, gamma=1.0) -> tuple:
+    """depth lines on a seafloor mesh (depth in m, positive down): (segments (n, 2, 2) as napari Vectors in
+    (row, col), their colours, the depths drawn); dark where the colours (0 to deep m, with gamma) are light,
+    light where they are dark"""
+    from matplotlib.figure import Figure
+    levels = [v for v in DEPTH_LINE_LEVELS if v < np.nanmax(depth)]
+    if not levels:
+        return np.empty((0, 2, 2)), np.empty((0, 4)), []
+    contours = Figure().add_subplot().tricontour(col, row, faces, depth, levels=levels)
+    segments, colors = [], []
+    for level, path in zip(levels, contours.get_paths()):
+        dark = min(level / deep, 1.0) ** gamma < 0.5
+        for line in path.to_polygons(closed_only=False):
+            if len(line) < 2:
+                continue
+            line = line[:, ::-1]  # (col, row) -> (row, col)
+            segments.append(np.stack([line[:-1], np.diff(line, axis=0)], axis=1))
+            colors.append(np.tile([0.1, 0.15, 0.25, 0.7] if dark else [0.85, 0.9, 0.95, 0.6], (len(line) - 1, 1)))
+    if not segments:
+        return np.empty((0, 2, 2)), np.empty((0, 4)), levels
+    return np.concatenate(segments), np.concatenate(colors), levels
+
+
+def faces_beyond(points, other_points, other_faces, distance) -> np.ndarray:
+    """other_faces (of other_points) with a corner farther than distance from all points: the cells of a
+    coarser mesh beyond a finer one's (its points at most 2 x distance apart)"""
+    from scipy.spatial import cKDTree
+    near, _ = cKDTree(points).query(other_points, distance_upper_bound=distance)
+    return other_faces[(~np.isfinite(near))[other_faces].any(axis=1)]
+
+
 def sea_depth_under_land(depth, index, keep=None) -> np.ndarray:
     """build_seafloor_surface's depth (with_index's index) with each land point but keep's (bool per point)
     at the nearest sea point's depth"""
