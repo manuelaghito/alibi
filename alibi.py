@@ -463,6 +463,23 @@ def _camera(viewer):
     return scene.camera if scene is not None and hasattr(scene, "camera") else viewer.camera
 
 
+def _fix_empty_vectors_in_3d():
+    """napari 0.10 gives an empty 2D Vectors layer shown in 3D a placeholder mesh of (3, 4) vertices: vispy then
+    fails at every redraw ("Last dimension should be 3 not 4"), e.g. after the velocity arrow is cleared; a
+    (3, 3) placeholder instead"""
+    from napari._vispy.layers.vectors import VispyVectorsLayer
+    original = VispyVectorsLayer._on_data_change
+
+    def _on_data_change(self):
+        if len(self.layer._view_data) or self.layer._slice_input.ndisplay != 3 or self.layer.ndim != 2:
+            return original(self)
+        self.node.set_data(vertices=np.zeros((3, 3)), faces=np.array([[0, 1, 2]]),
+                           face_colors=np.array([[0, 0, 0, 0]]))
+        self.node.update()
+        self._on_matrix_change()
+    VispyVectorsLayer._on_data_change = _on_data_change
+
+
 def keep_screen_width(viewer, layer, px):
     """Hold a Shapes/Vectors layer's line width at px screen pixels as the camera zooms (napari's
     edge_width is in data units, so it would grow when zooming in). The layer controls' edge-width
@@ -8523,6 +8540,7 @@ def main():
     # concatenated[_stitched].nc filename, so that alone doesn't tell two
     # runs apart; the parent directory (skip_2023-<stamp>-...) is the
     # actual identifying info.
+    _fix_empty_vectors_in_3d()  # before any layer is drawn
     viewer = napari.Viewer(
         title=" -- ".join(p for p in ("alibi", viewer_io.compound_name(ds),
                                        f"{args.input.resolve().parent.name}/{args.input.name}") if p)
