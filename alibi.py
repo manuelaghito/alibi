@@ -6020,7 +6020,7 @@ def _open_edges(faces):
     """a triangle mesh's edges of one face only, as sorted (a, b) rows in order: unique on one int64 per
     edge (np.unique over rows took ~0.5 s for a seafloor detail, this ~0.02 s)"""
     edges = np.sort(np.concatenate([faces[:, [0, 1]], faces[:, [1, 2]], faces[:, [2, 0]]]), axis=1).astype(np.int64)
-    n = int(edges.max()) + 1
+    n = int(edges.max(initial=0)) + 1
     key, count = np.unique(edges[:, 0] * n + edges[:, 1], return_counts=True)
     key = key[count == 1]
     return np.column_stack([key // n, key % n])
