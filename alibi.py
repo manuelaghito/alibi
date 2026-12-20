@@ -866,7 +866,7 @@ def set_canvas_status(viewer, key, text):
     overlay.font_size = 11
     overlay.color = "white"
     overlay.box = True
-    shown = [lines[k] for k in ("particles", "trajectories", "hover") if lines.get(k)]
+    shown = [lines[k] for k in ("particles", "trajectories", "seafloor", "hover") if lines.get(k)]
     overlay.text = "\n".join(shown)
     overlay.visible = bool(shown) and id(viewer) not in _CANVAS_STATUS_HIDDEN
 
@@ -940,6 +940,8 @@ def _setup_hover_readout(viewer, hover_layers):
                 continue
             text = f"{layer.name}: {_conc_value(value):.3g} {units}"
             break
+        if not text and add.fallback is not None and viewer.dims.ndisplay == 2:
+            text = add.fallback(point)
         set_canvas_status(viewer, "hover", text)
 
     viewer.mouse_move_callbacks.append(_on_mouse_move)
@@ -948,6 +950,7 @@ def _setup_hover_readout(viewer, hover_layers):
         if layer is not None and hasattr(layer, "vertex_values") and id(layer) not in hover_units:
             hover_units[id(layer)] = units
             hover_layers.append(layer)
+    add.fallback = None  # fallback(point) -> the text where no concentration is shown (the seafloor's depth)
 
     return add
 
@@ -2683,7 +2686,7 @@ class ViewControl(QWidget):
     inspector panels. bind() connects each one; an unbound one stays greyed out."""
 
     ROWS = (("Playback", "Color by", "Filter"), ("Concentration", "Transect", "Inspector"),
-            ("Mass", "Console"), ("3D", "Particles", "Trajectories"))
+            ("Mass", "Console", "Seafloor"), ("3D", "Particles", "Trajectories"))
     TIPS = {"Playback": "The Playback panel: time slider, play, speed",
             "Color by": "The Color by panel: colour the particles by a variable",
             "Filter": "The Filter panel: filters on variables (depth: z), start and passing areas",
@@ -2693,6 +2696,10 @@ class ViewControl(QWidget):
                   "(as napari's 2D/3D button). In 3D, drag pans; Shift+, Ctrl+ or right-drag turns and tilts; "
                   "Up/Down tilt. A run all round the globe shows a globe instead: drag rotates, the wheel zooms",
             "Trajectories": "The paths of the filtered particles (Filter panel), at most the number below",
+            "Seafloor": "The seafloor's depth under the map (Norkyst's, ETOPO1's beyond): light blue shallow to "
+                        "dark blue deep. Click again for depth lines (10, 20, 50, 100, 200 m...), a third time "
+                        "to hide both; the source is shown at the map's bottom left. Map only: the 3D view "
+                        "has its own seafloor",
             "Transect": "The Transect panel: particles and concentration along a line drawn on the map",
             "Inspector": "The Particle inspector: a clicked particle's variables over time",
             "Console": "napari's Python console (its >_ button): viewer, ds (the loaded data), args, "
@@ -6036,6 +6043,31 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
     # own --help text) -- always None here.
     return (update_concentration, get_time_window, set_cell_highlight, water_layer,
             sediment_layer, get_cell_value, None, None, None)
+
+
+DEPTH_LINE_LEVELS = (10, 20, 50, 100, 200, 300, 500, 1000, 2000, 3000, 4000, 5000)  # m, the map's depth lines
+
+
+def _depth_lines(row, col, depth, faces, deep):
+    """the map's depth lines on a seafloor mesh: (segments (n, 2, 2) as napari Vectors, their colours, the
+    depths drawn); dark over the light shallow blue, light over the dark deep blue"""
+    from matplotlib.figure import Figure
+    levels = [v for v in DEPTH_LINE_LEVELS if v < np.nanmax(depth)]
+    if not levels:
+        return np.empty((0, 2, 2)), np.empty((0, 4)), []
+    contours = Figure().add_subplot().tricontour(col, row, faces, depth, levels=levels)
+    segments, colors = [], []
+    for level, path in zip(levels, contours.get_paths()):
+        dark = (min(level / deep, 1.0)) ** SEA_DEPTH_GAMMA < 0.5
+        for line in path.to_polygons(closed_only=False):
+            if len(line) < 2:
+                continue
+            line = line[:, ::-1]  # (col, row) -> (row, col)
+            segments.append(np.stack([line[:-1], np.diff(line, axis=0)], axis=1))
+            colors.append(np.tile([0.1, 0.15, 0.25, 0.7] if dark else [0.85, 0.9, 0.95, 0.6], (len(line) - 1, 1)))
+    if not segments:
+        return np.empty((0, 2, 2)), np.empty((0, 4)), levels
+    return np.concatenate(segments), np.concatenate(colors), levels
 
 
 def _seafloor_mesh(depth, row, col, faces, m_per_unit):
@@ -10283,6 +10315,16 @@ def main():
             threading.Thread(target=_make, daemon=True).start()
             meshes_made.append(made)
         return meshes_made[0]
+    meshes_got = []
+
+    def _meshes_ready():
+        """the meshes once made (their making started if not yet), else None"""
+        if not meshes_got:
+            try:
+                meshes_got.append(_make_meshes().get_nowait())
+            except queue.Empty:
+                return None
+        return meshes_got[0]
     if not args.no_3d_prebuild and "z" in ds.variables:  # once the window is up; switched to only with --3d
         QTimer.singleShot(3000, lambda: meshes_made or (log("3D: building the meshes in the background"),
                                                         _make_meshes()))
@@ -10303,12 +10345,10 @@ def main():
         if not note_timer:  # napari's own 2D/3D button: no note from the click
             _overlay_note("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief")
 
-        made = _make_meshes()
 
         def _build():
-            try:
-                meshes = made.get_nowait()
-            except queue.Empty:
+            meshes = _meshes_ready()
+            if meshes is None:
                 QTimer.singleShot(100, _build)
                 return
             try:
@@ -10328,6 +10368,145 @@ def main():
                 _no_3d_view()
         QTimer.singleShot(100, _build)
     viewer.dims.events.ndisplay.connect(_lazy_3d, position="first")
+
+    # the seafloor's depth as the map's backdrop: the 3D view's seafloor (made once for both), and ETOPO1's where
+    # Norkyst has no sea (e.g. the Baltic); a second click adds depth lines, a third hides both
+    seafloor_2d, depth_lines, seafloor_state, seafloor_source = [], [], [0], [""]
+    seafloor_parts = []  # [(row, col, depth, faces, KD-tree of the points, reach, faces for the lines)], Norkyst first
+    sea_btn = view_control.buttons["Seafloor"]
+
+    def _seafloor_visible():
+        on_map = viewer.dims.ndisplay == 2
+        for layer in seafloor_2d:
+            layer.visible = seafloor_state[0] > 0 and on_map
+        if depth_lines:
+            depth_lines[0].visible = seafloor_state[0] == 2 and on_map
+        sea_btn.setChecked(seafloor_state[0] > 0)
+        sea_btn.setEnabled(on_map)  # the 3D view has its own seafloor
+        set_canvas_status(viewer, "seafloor", f"seafloor: {seafloor_source[0]}"
+                          if seafloor_2d and seafloor_state[0] > 0 and on_map else "")
+        sea_btn.setText("Depth lines" if seafloor_state[0] == 2 else "Seafloor")
+
+    def _make_seafloor_parts(sea):
+        """off the GUI thread: seafloor_parts and the source text"""
+        from scipy.spatial import cKDTree
+
+        def part(lon, lat, depth, faces):
+            row, col = to_display_xy(lon, lat, projection)
+            points = np.column_stack([row, col])
+            spacing = np.median(np.linalg.norm(points[faces[:1000, 0]] - points[faces[:1000, 1]], axis=1))
+            return row, col, depth, faces, cKDTree(points), 2 * spacing, faces
+        lon, lat, depth, faces, index = sea
+        # not the land at 0 m the 3D view has: on the map that is Norkyst's land, real sea elsewhere (the Baltic)
+        seafloor_parts.append(part(lon, lat, depth, faces[(depth[faces] > 0).any(axis=1)]))
+        if index is None:
+            return "ETOPO1 (1 arc-minute)"
+        source = ("Norkyst 800 m" if index[0] == 1
+                  else f"Norkyst 800 m, every {index[0]}{ {2: 'nd', 3: 'rd'}.get(index[0], 'th')} point")
+        try:
+            e_lon, e_lat, e_depth, e_faces = viewer_io.build_etopo_seafloor(land_bounds,
+                                                                            margin_deg=LAND_BOUNDS_MARGIN_DEG)
+        except Exception as err:
+            log(f"seafloor on the map: no ETOPO1 beyond Norkyst ({err})")
+            return source
+        row, col, depth, _, _, reach, _ = seafloor_parts[0]
+        wet = depth > 0
+        e_row, e_col = to_display_xy(e_lon, e_lat, projection)
+        # all of it under Norkyst (no gap at Norkyst's edge); its depth lines only beyond Norkyst's sea
+        near, _ = cKDTree(np.column_stack([row[wet], col[wet]])).query(np.column_stack([e_row, e_col]),
+                                                                        distance_upper_bound=reach / 2)
+        beyond = e_faces[(~np.isfinite(near))[e_faces].any(axis=1)]
+        if len(beyond):
+            seafloor_parts.append((*part(e_lon, e_lat, e_depth, e_faces)[:6], beyond))
+            source += ", ETOPO1 beyond"
+        return source
+
+    def _set_seafloor(state):
+        seafloor_state[0] = state
+        _seafloor_visible()
+        if not state or view_control.is_busy("Seafloor") or (seafloor_2d and (state == 1 or depth_lines)):
+            return
+        view_control.busy("Seafloor", True)
+        made = queue.Queue()
+
+        def _show():
+            meshes = _meshes_ready()
+            if meshes is None:
+                QTimer.singleShot(100, _show)
+                return
+            sea = meshes.get("sea") if isinstance(meshes, dict) else None
+            if sea is None:
+                view_control.busy("Seafloor", False)
+                view_control.status.setText("No seafloor here, see the log")
+                _set_seafloor(0)
+                return
+            if seafloor_2d:
+                _lines()
+                return
+            threading.Thread(target=lambda: made.put(_make_seafloor_parts(sea)), daemon=True).start()
+            _add_layers()
+
+        def _add_layers():
+            try:
+                seafloor_source[0] = made.get_nowait()
+            except queue.Empty:
+                QTimer.singleShot(100, _add_layers)
+                return
+            depth = np.concatenate([p[2] for p in seafloor_parts])
+            deep = float(np.percentile(depth[depth > 0], 99)) if np.any(depth > 0) else 1.0
+            for k, (row, col, depth, faces, *_) in enumerate(seafloor_parts):
+                seafloor_2d.append(napari.layers.Surface(
+                    (np.column_stack([row, col]), faces, depth), name="seafloor (map)" if k == 0 else
+                    "seafloor (map, ETOPO1)", colormap=NapariColormap(SEA_DEPTH_COLORS, name="sea depth (map)"),
+                    gamma=SEA_DEPTH_GAMMA, contrast_limits=(0.0, deep)))
+                viewer.layers.insert(0, seafloor_2d[-1])  # under the land and everything else; ETOPO1 under Norkyst
+            log(f"seafloor on the map ({seafloor_source[0]}): "
+                f"{sum(len(p[3]) for p in seafloor_parts)} faces, colours to {deep:.0f} m")
+            _lines()
+
+        def _lines():
+            if seafloor_state[0] < 2:
+                view_control.busy("Seafloor", False)
+                _seafloor_visible()
+                return
+            deep = seafloor_2d[0].contrast_limits[1]
+            threading.Thread(target=lambda: made.put([_depth_lines(*p[:3], p[6], deep) for p in seafloor_parts]),
+                             daemon=True).start()
+            _add_lines()
+
+        def _add_lines():
+            try:
+                parts = made.get_nowait()
+            except queue.Empty:
+                QTimer.singleShot(100, _add_lines)
+                return
+            view_control.busy("Seafloor", False)
+            segments = np.concatenate([p[0] for p in parts])
+            depth_lines.append(keep_screen_width(viewer, napari.layers.Vectors(
+                segments, name="depth lines", edge_color=np.concatenate([p[1] for p in parts]),
+                vector_style="line"), 1.0))
+            viewer.layers.insert(len(seafloor_2d), depth_lines[0])
+            _seafloor_visible()
+            log(f"depth lines at {', '.join(f'{v:g}' for v in max((p[2] for p in parts), key=len))} m: "
+                f"{len(segments)} segments")
+        _show()
+
+    def _depth_text(point):
+        """the mouse over the map with the seafloor shown and no concentration: the depth at the nearest point"""
+        if not (seafloor_2d and seafloor_2d[0].visible):
+            return ""
+        for _, _, depth, _, tree, reach, _ in seafloor_parts:
+            dist, i = tree.query(point)
+            if dist <= reach and depth[i] > 0:
+                return f"seafloor depth: {depth[i]:.0f} m"
+        return ""
+    if globe:
+        sea_btn.setToolTip("No seafloor on the map for a run all round the globe")
+    else:
+        sea_btn.setEnabled(True)
+        sea_btn.clicked.connect(lambda: _set_seafloor((seafloor_state[0] + 1) % 3))
+        hover_add.fallback = _depth_text
+        viewer.dims.events.ndisplay.connect(lambda event: _seafloor_visible())
     time_control = TimeControl(frames.n_time, time_labels, on_frame_changed, on_stop=_on_play_stop)
     time_control_box[0] = time_control
     bind_dock("Playback", add_dock(time_control, name="Playback", area="left"))
