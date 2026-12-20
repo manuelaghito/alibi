@@ -480,6 +480,14 @@ def _fix_empty_vectors_in_3d():
     VispyVectorsLayer._on_data_change = _on_data_change
 
 
+def _no_hover_value(layer):
+    """no value under the mouse for napari's status line, which reads it in a thread of its own: it read a
+    particles layer while a frame swapped its data and sizes (ValueError: shapes could not be broadcast);
+    clicks pick particles with their own lookup"""
+    layer._get_value = layer._get_value_3d = lambda *args, **kwargs: None
+    return layer
+
+
 def keep_screen_width(viewer, layer, px):
     """Hold a Shapes/Vectors layer's line width at px screen pixels as the camera zooms (napari's
     edge_width is in data units, so it would grow when zooming in). The layer controls' edge-width
@@ -6336,11 +6344,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     # cut by the seafloor (a particle on the bottom shows half), and a faint copy over everything: what the
     # seafloor covers still shows, e.g. in narrow fjords, where the drawn seafloor (depth 0 at the coast's
     # corners) is shallower than the model's
-    points3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
-                                    face_color="yellow", border_width=0, blending="translucent")
-    through3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D (through the seafloor)",
-                                     size=args.point_size, face_color="yellow", border_width=0,
-                                     blending="translucent_no_depth", opacity=PARTICLES_THROUGH_OPACITY)
+    points3d = _no_hover_value(napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
+                                                    face_color="yellow", border_width=0, blending="translucent"))
+    through3d = _no_hover_value(napari.layers.Points(
+        np.empty((0, 3)), name="particles 3D (through the seafloor)", size=args.point_size, face_color="yellow",
+        border_width=0, blending="translucent_no_depth", opacity=PARTICLES_THROUGH_OPACITY))
     # the selected particle's red dot at its depth: the map's is 2D, drawn at the surface in 3D
     marker3d = napari.layers.Points(np.empty((0, 3)), name="selected particle 3D", face_color="red",
                                     border_color="black", border_width=0.1, size=args.point_size,
@@ -7086,8 +7094,8 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
     sphere = napari.layers.Surface((np.zeros((len(g_lon), 3)), g_faces, g_land.astype(np.float32)),
                                    name="globe", shading="smooth", contrast_limits=(0, 1),
                                    colormap=NapariColormap([GLOBE_SEA_RGBA, LAND_3D_COLORS[0]], name="globe"))
-    points3d = napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
-                                    face_color="yellow", border_width=0, blending="translucent")
+    points3d = _no_hover_value(napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
+                                                    face_color="yellow", border_width=0, blending="translucent"))
     layers = [sphere, points3d]
 
     def _put_sphere():
@@ -9548,6 +9556,7 @@ def main():
     # this, hence layer_to_visual (checked against napari 0.9.2 and 0.10.0).
     # (start_layer/selected_marker_layer: when they are first listed, see list_when_used)
     viewer.window._qt_viewer.layer_to_visual[points_layer].node.scaling = False
+    _no_hover_value(points_layer)
     _debounced_zoom_settled = _debounce(on_zoom_settled)
     _camera(viewer).events.zoom.connect(_debounced_zoom_settled)
     if args.play_visible_only:
