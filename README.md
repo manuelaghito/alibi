@@ -181,11 +181,12 @@ log scale on each side of 0.
 | Click in an inspector plot | Jumps to that time |
 | Left / Right arrow | One output time back / forward; hold to play |
 | View panel's 3D button, or napari's 2D/3D | Switches view; in 3D, drag pans as on the map, Shift+, Ctrl+ or right-drag turns and tilts, Up/Down tilt, the wheel zooms |
+| View panel's 🌍 button | The particles on a globe at their depth, turned to face them: drag rotates, the wheel zooms; again: back to the map |
 | View panel's Zen button, or F11 | Only the map, full screen; Space plays and pauses; Esc or F11 back |
-| View panel's ◀ button, Ctrl+B, or their edge dragged far to the left | Hides the panels on the left; the ▶ tab on the map's left edge or Ctrl+B shows them again |
+| Ctrl+B, or the left panels' edge dragged far to the left | Hides the panels on the left; the ▶ tab on the map's left edge or Ctrl+B shows them again |
 | Filter panel | Draw Start (where particles started) and Target (where they passed) boxes or polygons with the mouse |
 
-napari's console (the View panel's Console button, or napari's `>_`) has, besides `viewer`: `ds`, the loaded dataset
+napari's console (the `>_` button in the View panel or napari's) has, besides `viewer`: `ds`, the loaded dataset
 (dims `trajectory, time`); `args`, the options; `selected_rows()` and `current_rows()`, the
 rows in `ds` of the selected particles and of those drawn now. For example
 `ds.isel(trajectory=selected_rows()).to_dataframe()`.
@@ -197,8 +198,11 @@ A few more options are for particular data sets and run setups; see
 
 ## Land layers
 
-Chosen with `--land` (default `auto`, see above); the others listed there are built as
-hidden layers to switch on in the layer list (hidden at start: Window menu > layer list).
+Chosen with `--land` (default `auto`, see above), or while running with the View panel's Land button (built the
+first time it is picked); the others listed with `--land` are built as hidden layers to switch on in the layer
+list (hidden at start: Window menu > layer list). For the equal-area and lat-lon concentration grids, the coastline
+last shown (GSHHG or OSM) also decides which empty cells are sea. The 3D view shows only the land its relief was
+made for.
 
 - **land (GSHHG)** / **land (OSM)**: roaring-landmask's coastline, the one OpenDrift's
   auto landmask uses (GSHHG) or OpenStreetMap's (finer).

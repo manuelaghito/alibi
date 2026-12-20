@@ -57,7 +57,7 @@ from qtpy.QtCore import QEvent, QObject, QPoint, QSize, Qt, QTimer  # noqa: E402
 from qtpy.QtWidgets import (  # noqa: E402
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSlider, QPushButton, QDoubleSpinBox, QComboBox,
     QCheckBox, QListWidget, QSizePolicy, QApplication, QLineEdit, QSpinBox,
-    QMessageBox, QProgressBar, QFileDialog, QGridLayout, QButtonGroup,
+    QMessageBox, QProgressBar, QFileDialog, QGridLayout, QButtonGroup, QMenu,
 )
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg, NavigationToolbar2QT  # noqa: E402
 from matplotlib.figure import Figure  # noqa: E402
@@ -1093,6 +1093,7 @@ def sort_land_layers(viewer):
 
 # the land that goes with each concentration grid (--land auto)
 GRID_LAND = {"norkyst": "norkyst", "topaz5": "topaz5", "model": "model"}
+MODEL_LAND_BOXES = {"norkyst": (54.2, 75.7, -4.6, 37.5), "topaz5": (41.5, 90.0, -180.0, 180.0)}  # their grids' lat/lon
 
 TOTAL_LABEL = "total mass"  # "total <weight_name>": total activity, total individuals, ...
 WATER_CONCENTRATION_UNITS = "ng/L"
@@ -1479,7 +1480,7 @@ def parse_args():
                         "cells), norkyst (Norkyst v3, with TOPAZ beyond it), topaz5. Default auto: "
                         "gshhg when the run used OpenDrift's auto landmask (global_landmask in its "
                         "readers), else the same as the concentration grid when that is model, norkyst "
-                        "or topaz5 (also when it is changed in the Concentration panel), else gshhg.")
+                        "or topaz5, else gshhg. The View panel's Land button changes it.")
     p.add_argument("--coarse-land", type=float, default=None, metavar="DEG",
                    help="Coarse GSHHG land beyond the detailed land, for the view zoomed out: in a lon/lat box DEG "
                         "degrees beyond the particles east and west, half that north and south, from 45 a circle DEG degrees around them (90: a "
@@ -2709,7 +2710,7 @@ class ViewControl(QWidget):
     inspector panels. bind() connects each one; an unbound one stays greyed out."""
 
     ROWS = (("Playback", "Color by", "Filter"), ("Concentration", "Transect", "Inspector"),
-            ("Mass", "Console", "Seafloor"), ("3D", "Particles", "Trajectories"))
+            ("Mass", "Land", "Seafloor"), ("3D", "Particles", "Trajectories"))
     TIPS = {"Playback": "The Playback panel: time slider, play, speed",
             "Color by": "The Color by panel: colour the particles by a variable",
             "Filter": "The Filter panel: filters on variables (depth: z), start and passing areas",
@@ -2718,7 +2719,12 @@ class ViewControl(QWidget):
             "3D": "Switch between the map and the 3D view: particles at their depth over the seafloor "
                   "(as napari's 2D/3D button). In 3D, drag pans; Shift+, Ctrl+ or right-drag turns and tilts; "
                   "Up/Down tilt. A run all round the globe shows a globe instead: drag rotates, the wheel zooms",
+            "Globe": "The particles on a globe at their depth, turned to face them: drag rotates, the wheel zooms. "
+                     "Click again to go back to the map",
             "Trajectories": "The paths of the filtered particles (Filter panel), at most the number below",
+            "Land": "The land drawn on the map: a coastline (GSHHG ~100 m, OSM finer) or a model's land mask, "
+                    "built the first time it is picked. The coastline (GSHHG or OSM) is also the equal-area "
+                    "concentration grid's land. Map only: the 3D view has the land of its relief",
             "Seafloor": "The seafloor's depth under the map (Norkyst's, ETOPO1's beyond): light blue shallow to "
                         "dark blue deep. Click again for depth lines (10, 20, 50, 100, 200 m...), a third time "
                         "to hide both; the source is shown at the map's bottom left. Map only: the 3D view "
@@ -2743,6 +2749,8 @@ class ViewControl(QWidget):
         for row, names in enumerate(self.ROWS):
             for col, name in enumerate(names):
                 btn = QPushButton(name)
+                if name == "Land":  # a menu of land sources (bound in main)
+                    btn.setMenu(QMenu(btn))
                 btn.setCheckable(True)
                 btn.setEnabled(False)  # until bound
                 btn.setToolTip(self.TIPS[name])
@@ -2795,14 +2803,16 @@ class ViewControl(QWidget):
         self.zen.setFixedSize(32, 28)
         self.zen.setToolTip("Zen: only the map, full screen, every panel, the menus and the status bar hidden. "
                             "F11 too; Esc or F11 back. Space plays and pauses, the arrows step")
-        self.hide_left = QPushButton("◀")
-        self.hide_left.setFixedSize(32, 28)
-        self.hide_left.setToolTip("Hide the panels on the left (this one too), as dragging their edge far "
-                                  "to the left; Ctrl+B shows them again")
         corner = QHBoxLayout()
         corner.setSpacing(4)
         corner.addWidget(self.zen)
-        corner.addWidget(self.hide_left)
+        for name, text in (("Globe", "🌍"), ("Console", ">_")):  # >_ as napari's console button
+            btn = self.buttons[name] = QPushButton(text)
+            btn.setCheckable(True)
+            btn.setEnabled(False)
+            btn.setToolTip(self.TIPS[name])
+            btn.setFixedSize(32, 28)
+            corner.addWidget(btn)
         corner.addStretch(1)
         grid.addLayout(corner, len(self.ROWS), 0)  # under 3D
         layout.addLayout(grid)
@@ -3056,10 +3066,10 @@ class ConcentrationSettingsWidget(QWidget):
 
     def __init__(self, compute, apply, get_t_index, species, mode, depth_range,
                  grids, grid, res_km, model_source, on_log_scale=None, export=None, export_dir="",
-                 coastline="gshhg", land="grid", on_colormap=None):
+                 on_colormap=None):
         super().__init__()
         self._compute, self._apply, self._get_t_index = compute, apply, get_t_index
-        self._model_source, self._coastline = model_source, coastline
+        self._model_source = model_source
         self._queue = queue.Queue()
         self._abort = threading.Event()
         lay = QVBoxLayout(self)
@@ -3112,25 +3122,11 @@ class ConcentrationSettingsWidget(QWidget):
         add_row("cell size", cell_size, "Cell size of the equal-area grid (km) or the lat-lon grid (degrees); "
                                         "auto: ~250 cells across the particles")
 
-        self.land = QComboBox()
-        self.land.addItem("the grid's", "grid")
-        for key, name in viewer_io.COASTLINE_NAMES.items():
-            self.land.addItem(name, key)
-        if land in GRID_LAND:  # a model's land given with --land, other than the grid's
-            self.land.addItem({"norkyst": "Norkyst", "topaz5": "TOPAZ5"}.get(land, land), land)
-        self.land.setCurrentIndex(self.land.findData(land))
-        add_row("land", self.land, "Land drawn over the concentration: the grid's own land mask, or a coastline "
-                                   "(GSHHG ~100 m, OpenStreetMap finer), which is also the equal-area grid's land")
-
         def grid_changed(g):
             for widget in rows["cell size"]:  # only the equal-area and lat-lon grids have a cell size to choose
                 widget.setVisible(g in ("auto", "latlon"))
             self.res_km.setVisible(g == "auto")
             self.res_deg.setVisible(g == "latlon")
-            own = g in GRID_LAND  # norkyst, topaz5 and model have their own land
-            self.land.model().item(0).setEnabled(own)
-            if not own and self.land.currentData() == "grid":
-                self.land.setCurrentIndex(self.land.findData(coastline))
         self.grid.currentIndexChanged.connect(lambda _: grid_changed(self.grid.currentData()))
         grid_changed(grid)
 
@@ -3322,9 +3318,7 @@ class ConcentrationSettingsWidget(QWidget):
                 "grid_file": self._model_source if grid == "model" else None,
                 "depth_range": (self.top.value(), None if self.to_floor.isChecked() else self.bottom.value()),
                 "species_mask": mask, "maps": self._selected_maps(), "only_filtered": self.only_filtered.isChecked(),
-                "coastline": (self.land.currentData() if self.land.currentData() in viewer_io.COASTLINE_NAMES
-                              else self._coastline),
-                "land": self.land.currentData()}
+                "coastline": viewer_io.COASTLINE}  # the equal-area grid's land: the coastline last shown
 
     def _start(self, settings=None):
         settings = settings or self.settings()
@@ -6350,12 +6344,16 @@ def _meshes_3d(args, land_bounds, land):
 def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_current_rows,
               get_current_t_index, fixed_pixel_size, add_dock, redraw, land="norkyst", view=None,
               on_switched=None, particles_wanted=lambda: True, depth_tint=None, meshes=None, hidden_vectors=None,
-              selected_marker=None, get_selected_rows=lambda: (), starts=(), start_depth=None):
+              selected_marker=None, get_selected_rows=lambda: (), starts=(), start_depth=None, active=lambda: True):
     """--3d: a "particles 3D" Points layer (depth, row, col) and a "seafloor" Surface, in the viewer
     only while napari shows 3D (the 2D particles layer is hidden then), the depth axis scaled by the
     exaggeration set in a "3D" panel. Returns update(t_index), called after each frame update.
-    view: the 2D (centre, zoom) to show again, when built after napari has already switched to 3D."""
+    view: the 2D (centre, zoom) to show again, when built after napari has already switched to 3D.
+    active(): this is the 3D view napari's 3D shows (not the globe)."""
     m_per_unit = 1 / COORD_SCALE_METERS if projection.transformer is not None else 111_000 / COORD_SCALE_LATLON
+
+    def _in_3d():
+        return viewer.dims.ndisplay == 3 and active()
     frames.ensure_loaded("z")
     layers = []
     # cut by the seafloor (a particle on the bottom shows half), and a faint copy over everything: what the
@@ -6542,7 +6540,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         """the Norkyst seafloor in view at full resolution (at most DETAIL_CELLS_3D cells), cut out of the
         coarse one; made on a thread. auto (the view stopped moving): only zoomed in to at most
         AUTO_DETAIL_CELLS 800 m cells (with the margin) and when the view is not already inside the 800 m detail"""
-        if viewer.dims.ndisplay != 3 or not detail_btn.isChecked():
+        if not _in_3d() or not detail_btn.isChecked():
             return
         def cells_800m(b):
             return (b[1] - b[0]) * (b[3] - b[2]) * 111.2 ** 2 * np.cos(np.radians(0.5 * (b[0] + b[1]))) / 0.64
@@ -6598,7 +6596,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             elif r is None:
                 if not auto:
                     log("3D: seafloor detail: the view is too large for more detail, zoom in")
-            elif viewer.dims.ndisplay == 3 and detail_btn.isChecked():
+            elif _in_3d() and detail_btn.isChecked():
                 _show_detail(bounds, *r)
             if detail_state["again"]:
                 detail_state["again"] = False
@@ -6690,7 +6688,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         for entry in starts3d:
             layer2d, get_rows, layer3d, shown = entry
             data2d = layer2d.data
-            if viewer.dims.ndisplay != 3 or (data2d is shown and not changed):
+            if not _in_3d() or (data2d is shown and not changed):
                 continue
             entry[3] = data2d
             rows = np.asarray(get_rows(), dtype=np.int64)
@@ -6711,7 +6709,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
 
     def _put_marker(event=None):
         rows = get_selected_rows()
-        if (selected_marker is None or viewer.dims.ndisplay != 3 or not len(selected_marker.data)
+        if (selected_marker is None or not _in_3d() or not len(selected_marker.data)
                 or len(rows) != 1):
             marker3d.data = np.empty((0, 3))
             return
@@ -6723,7 +6721,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         selected_marker.events.data.connect(_put_marker)
 
         def _marker_2d_off(event=None):
-            if selected_marker.visible and viewer.dims.ndisplay == 3:
+            if selected_marker.visible and _in_3d():
                 selected_marker.visible = False
         selected_marker.events.visible.connect(_marker_2d_off)
 
@@ -6734,7 +6732,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
 
     def _vectors_added(event):
         layer = event.value
-        if (viewer.dims.ndisplay == 3 and isinstance(layer, napari.layers.Vectors) and layer.visible
+        if (_in_3d() and isinstance(layer, napari.layers.Vectors) and layer.visible
                 and layer not in layers):
             layer.visible = False
             hidden_vectors.append(layer)
@@ -6742,12 +6740,12 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     # a land mask or concentration map added in 3D (e.g. OSM's, built then): in the same order, without the depth test
     viewer.layers.events.inserted.connect(
         lambda event: QTimer.singleShot(0, lambda: (_terrain_first(), _points_on_top()))
-        if viewer.dims.ndisplay == 3 and isinstance(event.value, napari.layers.Surface)
+        if _in_3d() and isinstance(event.value, napari.layers.Surface)
         and event.value not in layers and event.value is not detail_layer[0] else None)
 
     def _vectors_off_first(event=None):
         """before napari's own switch: its first 3D draw failed on them ("Last dimension should be 3 not 4")"""
-        if viewer.dims.ndisplay != 3:
+        if not _in_3d():
             return
         for layer in viewer.layers:
             if layer.visible and isinstance(layer, napari.layers.Vectors) and layer not in layers:
@@ -6761,7 +6759,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     land_heights = {}  # their points' nearest relief heights, for the 3D colours
 
     def _on_ndisplay(event=None):
-        on = viewer.dims.ndisplay == 3
+        on = _in_3d()
         if on == shown_3d[0]:
             return
         shown_3d[0] = on
@@ -6796,7 +6794,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                 viewer.layers.move(viewer.layers.index(layer), len(viewer.layers))
 
     def _switch(on):
-        if on != (viewer.dims.ndisplay == 3):
+        if on != (_in_3d()):
             return  # switched again meanwhile; that switch's own call does it
         dock.setVisible(on)
         try:
@@ -6916,9 +6914,15 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     cam.synced = True
     # and the same area again ourselves: adding the 3D layers (a new depth axis) still moved it
     left_view = [view]
+    left_angles = [(0.0, 0.0, 0.0)]  # its 3D angles when last left (napari's first: straight down); the globe turns
 
     def _view_before_switch(event=None):
-        left_view[0] = (tuple(cam.center[-2:]), cam.zoom)
+        if _in_3d() or shown_3d[0]:  # not to or from the globe
+            left_view[0] = (tuple(cam.center[-2:]), cam.zoom)
+        if shown_3d[0] and not _in_3d():
+            left_angles[0] = tuple(cam.angles)
+        elif _in_3d() and not shown_3d[0]:  # before napari's first 3D draw, not after it (the globe turns)
+            cam.angles = left_angles[0]
     viewer.dims.events.ndisplay.connect(_view_before_switch, position="first")
 
     def _restore_view():
@@ -6927,6 +6931,8 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         (r, c), zoom = left_view[0]
         cam.center = (0.0, r, c) if viewer.dims.ndisplay == 3 else (r, c)
         cam.zoom = zoom
+        if viewer.dims.ndisplay == 3:
+            cam.angles = left_angles[0]
 
     # Drag pans, as on the map (and in Google Earth); Shift+, Ctrl+ or right-drag is a turntable
     # instead of napari's free (arcball) rotation, which tips the sea surface when dragged near the
@@ -6947,7 +6953,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
         cam.set_view_direction(tuple(-np.cos(el) * vert + np.sin(el) * hor), tuple(np.cos(el) * hor + np.sin(el) * vert))
 
     def _turntable(viewer_, event):
-        if viewer.dims.ndisplay != 3:
+        if not _in_3d():
             return
         v = np.asarray(cam.view_direction, dtype=float)
         u = np.asarray(cam.up_direction, dtype=float)
@@ -6977,7 +6983,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
 
     def _zoom_to_pointer(viewer_, event):
         """3D: the wheel zooms towards the ground under the mouse pointer, as the map does"""
-        if viewer.dims.ndisplay != 3:
+        if not _in_3d():
             return
         height, width = viewer.window._qt_viewer.canvas.size  # napari: (height, width)
         dx, dy = np.asarray(event.pos, dtype=float) - 0.5 * np.array([width, height])
@@ -6991,15 +6997,15 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     viewer.mouse_wheel_callbacks.append(_zoom_to_pointer)
 
     def _keep_napari_drag_off(event=None):  # napari turns it back on with the selected layer: it would rotate too
-        if viewer.dims.ndisplay == 3 and cam.mouse_pan:
+        if _in_3d() and cam.mouse_pan:
             cam.mouse_pan = False
-        if viewer.dims.ndisplay == 3 and cam.mouse_zoom:  # the wheel: _zoom_to_pointer
+        if _in_3d() and cam.mouse_zoom:  # the wheel: _zoom_to_pointer
             cam.mouse_zoom = False
     cam.events.mouse_pan.connect(_keep_napari_drag_off)
     cam.events.mouse_zoom.connect(_keep_napari_drag_off)
     for ev in (cam.events.zoom, cam.events.center, cam.events.angles):
         ev.connect(lambda event=None: detail_timer.start()
-                   if viewer.dims.ndisplay == 3 and detail_btn.isChecked() else None)
+                   if _in_3d() and detail_btn.isChecked() else None)
 
     # Up/Down tilt (held: keep tilting), wherever the focus is but in widgets that use them
     from qtpy.QtWidgets import QAbstractItemView, QAbstractSlider, QAbstractSpinBox, QPlainTextEdit, QTextEdit
@@ -7007,7 +7013,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     class _TiltKeys(QObject):
         def eventFilter(self, obj, event):
             if (event.type() != QEvent.KeyPress or event.key() not in (Qt.Key_Up, Qt.Key_Down)
-                    or event.modifiers() & ~Qt.KeypadModifier or viewer.dims.ndisplay != 3):
+                    or event.modifiers() & ~Qt.KeypadModifier or not _in_3d()):
                 return False
             main_window = getattr(viewer.window, "_qt_window", None)
             focus = QApplication.focusWidget()
@@ -7026,7 +7032,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     QApplication.instance().installEventFilter(_tilt_keys)
 
     def _only_in_3d(event=None):
-        if points3d.visible and viewer.dims.ndisplay != 3:
+        if points3d.visible and not _in_3d():
             points3d.visible = False  # in 2D napari would show only a depth slice of it
     points3d.events.visible.connect(_only_in_3d)
     # every dims event, not only events.ndisplay: the way back to 2D did not always arrive there
@@ -7060,32 +7066,40 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     return update
 
 
-GLOBE_STEP_DEG = 0.25  # the globe's land/sea cells
+GLOBE_STEP_DEG = 0.25  # the globe's land/sea cells, without the land's polygons (shapely < 2.1)
+GLOBE_SEA_STEP_DEG = 1.0  # the sea sphere's cells under the land's polygons
 GLOBE_EXAGGERATION = 50.0  # depth on the globe: the ocean is 4 km deep on a 6371 km sphere
 EARTH_RADIUS_M = 6_371_000.0
 GLOBE_SEA_RGBA = [0.16, 0.36, 0.58, 1.0]
 
 
-def globe_mesh(step=GLOBE_STEP_DEG):
-    """a lon/lat sphere mesh for the globe: (lon, lat, land (bool), faces), faces counter-clockwise seen from
-    outside (east x north = up); no napari, safe off the GUI thread"""
+def globe_mesh():
+    """the globe's meshes: a lon/lat sphere (lon, lat, land (bool), faces), faces counter-clockwise seen from
+    outside (east x north = up), and the land's polygons (lon, lat, faces) over it, with sharp coasts; without
+    them (shapely < 2.1) the sphere's own points are land or sea. No napari, safe off the GUI thread"""
+    land_mesh = viewer_io.build_globe_land_mesh()
+    step = GLOBE_STEP_DEG if land_mesh is None else GLOBE_SEA_STEP_DEG
     lat = np.arange(-90.0, 90.0 + step / 2, step)
     lon = np.arange(-180.0, 180.0 + step / 2, step)
     lon2, lat2 = np.meshgrid(lon, lat)
-    land = viewer_io.roaring_landmask().contains_many(lon2.ravel().astype(float), lat2.ravel().astype(float))
+    land = (viewer_io.roaring_landmask().contains_many(lon2.ravel().astype(float), lat2.ravel().astype(float))
+            if land_mesh is None else np.zeros(lon2.size))
     ny, nx = lat2.shape
     a = (np.arange(ny - 1)[:, None] * nx + np.arange(nx - 1)[None, :]).ravel()
     faces = np.concatenate([np.column_stack([a, a + 1, a + nx + 1]), np.column_stack([a, a + nx + 1, a + nx])])
-    return lon2.ravel(), lat2.ravel(), np.asarray(land, dtype=bool), faces.astype(np.int32)
+    return lon2.ravel(), lat2.ravel(), np.asarray(land, dtype=bool), faces.astype(np.int32), land_mesh
 
 
 def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get_current_t_index,
                  fixed_pixel_size, add_dock, redraw, view=None, on_switched=None, particles_wanted=lambda: True,
-                 depth_tint=None):
-    """the 3D view of a global run: the particles on a globe at their depth (exaggerated), over a land/sea
+                 depth_tint=None, active=lambda: True):
+    """the 3D view of a global run (or of any, with the globe button): the particles on a globe at their depth (exaggerated), over a land/sea
     sphere whose sea is pulled down to the depth most particles stay above; drag rotates (napari's own
     3D camera), the wheel zooms. Same interface as _setup_3d: update(t_index), .points3d, .set_paths,
-    .set_tracks (trajectories are not drawn on the globe yet)."""
+    .set_tracks (trajectories are not drawn on the globe yet). active(): the globe is what napari's 3D shows."""
+
+    def _in_3d():
+        return viewer.dims.ndisplay == 3 and active()
     unit_m = 1 / COORD_SCALE_METERS  # display units as the map's: one per 100 m
     r_disp = EARTH_RADIUS_M / unit_m
     cam = _camera(viewer)
@@ -7106,7 +7120,7 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
         x, y, z = r * np.cos(la) * np.cos(lo), r * np.cos(la) * np.sin(lo), r * np.sin(la)
         return np.column_stack([flip * x, -z, y])
 
-    g_lon, g_lat, g_land, g_faces = mesh
+    g_lon, g_lat, g_land, g_faces, land_mesh = mesh
     if flip < 0:  # mirrored axes: the faces' outside turns with them
         g_faces = g_faces[:, ::-1]
     z_all = frames.extra["z"] if "z" in frames.extra else None
@@ -7122,6 +7136,12 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
     points3d = _no_hover_value(napari.layers.Points(np.empty((0, 3)), name="particles 3D", size=args.point_size,
                                                     face_color="yellow", border_width=0, blending="translucent"))
     layers = [sphere, points3d]
+    if land_mesh is not None:  # at sea level, over the sea pulled down
+        l_lon, l_lat, l_faces = land_mesh
+        layers.insert(1, napari.layers.Surface(
+            (xyz(l_lon, l_lat, np.zeros(len(l_lon))), l_faces[:, ::-1] if flip < 0 else l_faces,
+             np.ones(len(l_lon), dtype=np.float32)), name="globe land", shading="smooth", contrast_limits=(0, 1),
+            colormap=NapariColormap([LAND_3D_COLORS[0], LAND_3D_COLORS[0]], name="globe land")))
 
     def _put_sphere():
         sphere.data = (xyz(g_lon, g_lat, np.where(g_land, 0.0, sea_m)), g_faces, g_land.astype(np.float32))
@@ -7196,31 +7216,32 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
 
     hidden = []  # the map's visible layers, hidden while the globe shows
     left_view = [view]
-    globe_view = [None]  # (view direction, up direction, zoom) when last left
+    globe_view = [None]  # the camera (center, zoom, angles) when last left
     shown = [False]
 
     def _before_switch(event=None):
         """before napari's own switch (it fails to draw a Vectors layer in 3D): the map's layers off"""
-        if viewer.dims.ndisplay == 3 and not shown[0]:
-            if cam.center is not None and len(cam.center) == 2:
-                left_view[0] = (tuple(cam.center), cam.zoom)
+        if _in_3d() and not shown[0]:
+            left_view[0] = (tuple(cam.center[-2:]), cam.zoom)
+            if globe_view[0] is not None:  # before napari's first 3D draw
+                cam.update(globe_view[0])
             for layer in viewer.layers:
                 if layer.visible and layer not in layers:
                     layer.visible = False
                     hidden.append(layer)
         elif viewer.dims.ndisplay == 2 and shown[0]:
-            globe_view[0] = (tuple(cam.view_direction), tuple(cam.up_direction), cam.zoom)
+            globe_view[0] = {"center": tuple(cam.center), "zoom": cam.zoom, "angles": tuple(cam.angles)}
     viewer.dims.events.ndisplay.connect(_before_switch, position="first")
 
     def _added(event):  # a layer added while the globe shows (e.g. a concentration map): on the map only
         layer = event.value
-        if viewer.dims.ndisplay == 3 and layer not in layers and layer.visible:
+        if _in_3d() and layer not in layers and layer.visible:
             layer.visible = False
             hidden.append(layer)
     viewer.layers.events.inserted.connect(_added)
 
     def _switch(on):
-        if on != (viewer.dims.ndisplay == 3) or on == shown[0]:
+        if on != (_in_3d()) or on == shown[0]:
             return
         shown[0] = on
         dock.setVisible(on)
@@ -7247,9 +7268,10 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
                     _look_at(p.mean(axis=0) if len(rows) and len(p) and np.linalg.norm(p.mean(axis=0)) > 1
                              else xyz([10.0], [50.0], [0.0])[0])
                 else:
-                    v, u, zoom = globe_view[0]
-                    cam.set_view_direction(v, u)
-                    cam.zoom = zoom
+                    cam.update(globe_view[0])
+                globe_view[0] = {"center": tuple(cam.center), "zoom": cam.zoom, "angles": tuple(cam.angles)}
+                # again after the first draw, which can move it (as the flat 3D view's)
+                QTimer.singleShot(100, lambda: cam.update(globe_view[0]) if shown[0] else None)
             else:
                 if viewer.layers.selection.active is points3d:
                     viewer.layers.selection.active = points_layer
@@ -7269,16 +7291,17 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
             on_switched()
 
     def _on_ndisplay(event=None):
-        on = viewer.dims.ndisplay == 3
+        on = _in_3d()
         if on != shown[0]:
             QTimer.singleShot(0, lambda: _switch(on))  # after napari has finished its own switch
     viewer.dims.events.connect(_on_ndisplay)
     points3d.events.visible.connect(
-        lambda event=None: setattr(points3d, "visible", False) if points3d.visible and viewer.dims.ndisplay != 3
+        lambda event=None: setattr(points3d, "visible", False) if points3d.visible and not _in_3d()
         else None)
     points_layer.events.face_color.connect(lambda event=None: update(get_current_t_index()))
     _put_sphere()
-    log(f"Globe: {len(g_lon)} points, {len(g_faces)} faces, sea floor drawn at {sea_m:.0f} m, "
+    log(f"Globe: {len(g_lon)} points, {len(g_faces)} faces" + (f", land {len(land_mesh[2])} faces" if land_mesh else "")
+        + f", sea floor drawn at {sea_m:.0f} m, "
         f"depth exaggeration {exag_now[0]:g}")
     _before_switch()  # built during the first switch: the map's layers off before napari draws
     _on_ndisplay()
@@ -8121,7 +8144,6 @@ def _setup_transect(viewer, frames, projection, points_layer, get_current_rows, 
             if kind == "pick":
                 _select(i)
             from qtpy.QtGui import QCursor
-            from qtpy.QtWidgets import QMenu
             menu = QMenu(viewer.window._qt_viewer.canvas.native)
             menu.addAction("Copy\tCtrl+C", _on_copy)
             menu.addAction("Paste\tCtrl+V", _on_paste)
@@ -9708,11 +9730,46 @@ def main():
     cell_ranking_widget.top_n.setValue(args.rank_top)
     cell_ranking_dock = add_dock(cell_ranking_widget, name="Cell ranking", area="right")
 
-    if hasattr(update_concentration, "compute"):
-        def _grid_land_names(kind):
-            # the TOPAZ land beyond Norkyst's edge goes with Norkyst's, below it
-            return (["land (TOPAZ5 beyond Norkyst)"] if kind == "norkyst" else []) + [LAND_LAYER_NAMES[kind]]
+    def land_meshes(kind, grid_file):
+        """off the GUI thread: the layer names of land `kind` (gshhg: the current coastline's) and the meshes
+        of those not in the viewer yet; the TOPAZ land beyond Norkyst's edge goes with Norkyst's"""
+        names = (["land (TOPAZ5 beyond Norkyst)"] if kind == "norkyst" else []) + [LAND_LAYER_NAMES[kind]]
+        meshes = {}
+        for name in names:
+            if name not in viewer.layers:
+                try:
+                    meshes[name] = (clip_land(viewer_io.build_topaz_land_mesh(
+                        land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG), land_bounds, LAND_BOUNDS_MARGIN_DEG)
+                        if name == "land (TOPAZ5 beyond Norkyst)" else build_land(kind, grid_file))
+                except Exception as err:
+                    log(f"{name} skipped ({type(err).__name__}: {err})")
+        return names, meshes
 
+    def add_land(names, meshes):
+        """land_meshes' result added with the other land and shown instead of it (the coarse land around stays:
+        it is the background beyond any detailed land)"""
+        land_names = all_land_names()
+        shown = [viewer.layers[n] for n in land_names
+                 if n != COARSE_LAND_NAME and n in viewer.layers and viewer.layers[n].visible]
+        at = min((viewer.layers.index(n) for n in land_names if n in viewer.layers), default=0)
+        for name, (land_v, land_f, land_vals) in meshes.items():
+            if len(land_f):
+                viewer.layers.insert(at, napari.layers.Surface(  # with the land, so under nothing new
+                    (np.column_stack(to_display_xy(land_v[:, 1], land_v[:, 0], projection)), land_f, land_vals),
+                    name=name, colormap="gray", opacity=1.0, contrast_limits=LAND_CONTRAST_LIMITS, visible=False,
+                    metadata={"land_detail_m": land_detail_m(land_v, land_f)}))
+                log(f"{name} built: {len(land_v)} vertices, {len(land_f)} faces, "
+                    f"detail ~{viewer.layers[name].metadata['land_detail_m']:.0f} m")
+        if any(n in viewer.layers for n in names):
+            for layer in shown:
+                layer.visible = False
+            for name in names:
+                if name in viewer.layers:
+                    viewer.layers[name].visible = True
+        sort_land_layers(viewer)
+        backdrop_to_bottom(viewer)
+
+    if hasattr(update_concentration, "compute"):
         _filtered_upd = []
         _last_upd = [update_concentration]
 
@@ -9732,27 +9789,7 @@ def main():
             return _filtered_upd[0]
 
         def _compute_concentration(settings, progress=None, check=None, **kw):
-            coastline = settings.get("coastline", args.coastline)
-            viewer_io.COASTLINE = coastline
-            LAND_LAYER_NAMES["gshhg"] = f"land ({viewer_io.COASTLINE_NAMES[coastline]})"
-            result = _conc_target(settings).compute(settings, progress, check, **kw)
-            # the land picked in the panel, built here off the GUI thread when not there yet
-            land = settings.get("land", "grid")
-            kind = (GRID_LAND.get(settings["grid"], "gshhg") if land == "grid"
-                    else land if land in GRID_LAND else "gshhg")
-            meshes = {}
-            for name in _grid_land_names(kind):
-                if name not in viewer.layers:
-                    if progress is not None:
-                        progress(1.0, f"building {name}")
-                    try:
-                        meshes[name] = (clip_land(viewer_io.build_topaz_land_mesh(
-                            land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG), land_bounds, LAND_BOUNDS_MARGIN_DEG)
-                            if name == "land (TOPAZ5 beyond Norkyst)" else build_land(kind, settings["grid_file"]))
-                    except Exception as err:
-                        log(f"{name} skipped ({type(err).__name__}: {err})")
-            result["land"] = (_grid_land_names(kind), meshes)
-            return result
+            return _conc_target(settings).compute(settings, progress, check, **kw)
 
         # one colormap per kind of map (water, sediment, total), the same on all its layers (every grid,
         # the kept ones, the filtered set): a name, a napari Colormap (picked in the layer controls), or
@@ -9816,7 +9853,7 @@ def main():
             for key, layer in target.layers.items():
                 hover_add(layer, {"water": WATER_CONCENTRATION_UNITS,
                                   "sediment": SEDIMENT_CONCENTRATION_UNITS}.get(key, _total_mass_units))
-            _apply_land(result, target)
+            _apply_land(target)
             if viewer.dims.ndisplay == 2:  # the layers just added took the active one: clicks no longer picked particles
                 viewer.layers.selection.active = points_layer
 
@@ -9848,40 +9885,14 @@ def main():
             if shown is None:
                 return
             _show_conc_set(target)
-            _apply_land({}, target)
+            _apply_land(target)
             conc_panel.status.setText("Showing the map of all particles" if not on else
                                       f"Showing the map of only the filtered particles ({shown.get('filter_text', '')}): "
                                       "Compute makes it again for the filters now")
             target(get_current_t_index())
 
-        def _apply_land(result, target):
-            """the land result made, the concentration under the land, target's colorbar"""
-            if "land" in result:
-                names, meshes = result["land"]
-                land_names = all_land_names()
-                # (the coarse land around stays: it is the background beyond any detailed land)
-                shown = [viewer.layers[n] for n in land_names
-                         if n != COARSE_LAND_NAME and n in viewer.layers and viewer.layers[n].visible]
-                for name, (land_v, land_f, land_vals) in meshes.items():
-                    if len(land_f):
-                        viewer.add_surface(
-                            (np.column_stack(to_display_xy(land_v[:, 1], land_v[:, 0], projection)), land_f,
-                             land_vals), name=name, colormap="gray", opacity=1.0, contrast_limits=LAND_CONTRAST_LIMITS,
-                            visible=False, metadata={"land_detail_m": land_detail_m(land_v, land_f)})
-                        log(f"{name} built: {len(land_v)} vertices, {len(land_f)} faces, "
-                            f"detail ~{viewer.layers[name].metadata['land_detail_m']:.0f} m")
-                # the land just made replaces the land shown (TOPAZ beyond Norkyst goes with Norkyst's)
-                if any(n in viewer.layers for n in names):
-                    for layer in shown:
-                        layer.visible = False
-                    for name in names:
-                        if name in viewer.layers:
-                            viewer.layers[name].visible = True
-                # new land at the bottom (napari adds on top), TOPAZ under Norkyst
-                for name in reversed(list(meshes)):
-                    if name in viewer.layers:
-                        viewer.layers.move(viewer.layers.index(name), 0)
-                sort_land_layers(viewer)
+        def _apply_land(target):
+            """the concentration under the land, target's colorbar"""
             # concentration under the land (opaque on land cells only), as at startup
             land_idx = [viewer.layers.index(n) for n in all_land_names()
                         if n in viewer.layers]
@@ -9922,19 +9933,16 @@ def main():
         if update_concentration.startup is not None:  # the concentration asked for on the command line
             panel_start = dict(
                 mode=args.conc_period, depth_range=(0.0, -max(args.zlevels)) if surface_band else (0.0, None),
-                grid=args.grid, res_km=args.conc_res_km,
-                land=("grid" if args.land in ("auto", GRID_LAND.get(args.grid))
-                      else args.land if args.land in GRID_LAND else args.coastline))
+                grid=args.grid, res_km=args.conc_res_km)
         else:  # none: the panel starts from daily means of the top 20 m on a 10 km auto grid
             panel_start = dict(mode="daily", depth_range=(0.0, 20.0), grid="auto",
-                               res_km=args.conc_res_km or 10.0, land=args.coastline)
+                               res_km=args.conc_res_km or 10.0)
         conc_panel = ConcentrationSettingsWidget(
             _compute_concentration, _apply_concentration, get_current_t_index,
             viewer_io.species_names(ds), panel_start["mode"], panel_start["depth_range"],
             viewer_io.available_grids(model_source), panel_start["grid"], panel_start["res_km"], model_source,
             on_log_scale=_set_conc_scale, export=lambda *a, **k: _last_upd[0].export(*a, **k),
-            export_dir=str(Path(str(args.input)).parent), coastline=args.coastline, land=panel_start["land"],
-            on_colormap=_set_conc_colormap,
+            export_dir=str(Path(str(args.input)).parent), on_colormap=_set_conc_colormap,
         )
         conc_panel.only_filtered.toggled.connect(_on_only_filtered)
         filter_watch = QTimer(conc_panel)  # "only filtered" clickable while a filter is set
@@ -10078,7 +10086,7 @@ def main():
         fetch_velocity_timeseries_async=_fetch_velocity_timeseries_async,
         rank_window=args.rank_window, top_n=args.rank_top or 10**9, get_filtered_conc=_filtered_conc,
         get_points3d=lambda: view_3d[0].points3d if viewer.dims.ndisplay == 3 and view_3d[0] is not None else None,
-        in_3d_map=lambda: viewer.dims.ndisplay == 3 and view_3d[0] is not None and not globe,
+        in_3d_map=lambda: viewer.dims.ndisplay == 3 and view_3d[0] is not None and not globe(),
     )
     for layer in list(viewer.layers):
         layer.mouse_drag_callbacks.append(click_callback)
@@ -10227,11 +10235,20 @@ def main():
     # particles (3D) and trajectories (3D and map) towards deep blue with depth; the 3D panel's checkbox
     depth_tint = {"on": True, "depth": None, "changed": lambda: _tint_map_paths()}
 
-    # all round the globe: the globe instead of the flat 3D view
-    globe = land_bounds[3] - land_bounds[2] > 180
+    # all round the globe: the globe instead of the flat 3D view; for any run with the globe button
+    globe_only = land_bounds[3] - land_bounds[2] > 180
+    three_d_kind = ["globe" if globe_only else "flat"]  # the 3D view napari's 3D shows
+    views_3d = {}  # each kind's view, once built
+
+    def globe():
+        return three_d_kind[0] == "globe"
+
+    def _choose_3d(kind):  # on the map only: the 3D view the next switch shows
+        three_d_kind[0] = kind
+        view_3d[0] = views_3d.get(kind)
 
     def _build_3d(view=None, meshes=None):
-        if globe:
+        if globe():
             for layer in early_hidden:  # the globe hides the map's layers itself
                 if layer in viewer.layers:
                     layer.visible = True
@@ -10241,7 +10258,7 @@ def main():
                                       redraw=lambda: update_frame(get_current_t_index()), view=view,
                                       on_switched=_switched_3d,
                                       particles_wanted=lambda: view_control.buttons["Particles"].isChecked(),
-                                      depth_tint=depth_tint)
+                                      depth_tint=depth_tint, active=globe)
         else:
             view_3d[0] = _setup_3d(viewer, args, frames, projection, land_bounds, points_layer,
                                    get_current_rows, get_current_t_index, _fixed_pixel_size, add_dock,
@@ -10252,7 +10269,9 @@ def main():
                                    selected_marker=selected_marker_layer, get_selected_rows=get_selected_rows,
                                    starts=[(start_layer, lambda: start_layer.metadata.get("rows", [])),
                                            (all_seeds_layer, seed_rows_shown)],
-                                   start_depth=lambda rows: frames.extra["z"][rows, all_first_idx[rows]])
+                                   start_depth=lambda rows: frames.extra["z"][rows, all_first_idx[rows]],
+                                   active=lambda: not globe())
+        views_3d[three_d_kind[0]] = view_3d[0]
         update_frame.after.append(view_3d[0])
         QTimer.singleShot(0, lambda: _paths_to_3d())  # defined further down (--3d builds it right away)
         # only in 3D: on the way back to the map they are hidden while the map's are still hidden too
@@ -10321,59 +10340,85 @@ def main():
         for f in switched_3d:
             f()
 
-    def _set_3d(on):
-        """the switch, after the button shows it is working (the first 3D view takes a while to build)"""
+    def _set_3d(on, kind=None):
+        """the switch, after the button shows it is working (the first 3D view takes a while to build); kind:
+        the 3D view to show (flat or globe), else the last one"""
         if (viewer.dims.ndisplay == 3) == on:
             return
+        if on and kind and not view_control.is_busy("3D"):
+            _choose_3d(kind)
         if not view_control.is_busy("3D"):
             QTimer.singleShot(300_000, lambda: view_control.is_busy("3D") and _switched_3d())  # never stuck
         view_control.busy("3D", True, "3D" if on else "2D")
-        first = on and not built[0]
-        _overlay_note(("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief") if first
+        first = on and three_d_kind[0] not in built
+        _overlay_note(("Building the 3D globe" if globe() else "Building the 3D view: seafloor and land relief") if first
                       else "Showing the 3D view" if on else "Back to the map")
         QTimer.singleShot(50, lambda: setattr(viewer.dims, "ndisplay", 3 if on else 2))  # once that is drawn
-    built = [False]
-    view_control.bind("3D", _set_3d, lambda: viewer.dims.ndisplay == 3, switched_3d.append, on_text="2D")
+    built = set()  # the kinds of 3D view built or being built
+    view_control.bind("3D", lambda on: _set_3d(on, "globe" if globe_only else "flat"),
+                      lambda: viewer.dims.ndisplay == 3, switched_3d.append, on_text="2D")
+
+    def _set_globe(on):
+        """the globe button: the globe, or back to the map; from the flat 3D view through the map"""
+        if viewer.dims.ndisplay == 3:
+            if view_control.is_busy("3D"):
+                return
+            to_globe = on and not globe()
+            _set_3d(False)
+
+            def _then():
+                if view_control.is_busy("3D") or viewer.dims.ndisplay == 3:
+                    QTimer.singleShot(100, _then)
+                    return
+                _set_3d(True, "globe")
+            if to_globe:
+                QTimer.singleShot(100, _then)
+        elif on:
+            _set_3d(True, "globe")
+    view_control.bind("Globe", _set_globe, lambda: viewer.dims.ndisplay == 3 and globe(), switched_3d.append)
     # built at the first switch to 3D (--3d: the View panel's switch, once the window is up), off the GUI thread
 
     def _no_3d_view():  # nothing switches: the label follows napari's own switch
         _switched_3d()
         viewer.dims.events.ndisplay.connect(lambda event: _switched_3d())
 
-    meshes_made = []  # the queue the meshes come in, once their thread has started
+    meshes_made = {}  # each kind's queue its meshes come in, once their thread has started
 
-    def _make_meshes():
-        """the 3D view's meshes off the GUI thread, started once: at start-up, or at the first switch to 3D"""
-        if not meshes_made:
+    def _make_meshes(kind=None):
+        """a 3D view's meshes off the GUI thread, started once: at start-up, or at the first switch to it"""
+        kind = kind or three_d_kind[0]
+        if kind not in meshes_made:
             made = queue.Queue()
 
             def _make():
                 try:
-                    made.put(globe_mesh() if globe else meshes_3d(args, land_bounds, land))
+                    made.put(globe_mesh() if kind == "globe" else meshes_3d(args, land_bounds, land))
                 except Exception:
                     import traceback
                     made.put(traceback.format_exc())
             threading.Thread(target=_make, daemon=True).start()
-            meshes_made.append(made)
-        return meshes_made[0]
-    meshes_got = []
+            meshes_made[kind] = made
+        return meshes_made[kind]
+    meshes_got = {}
 
-    def _meshes_ready():
-        """the meshes once made (their making started if not yet), else None"""
-        if not meshes_got:
+    def _meshes_ready(kind=None):
+        """the meshes of kind (the 3D view's kind now) once made (their making started if not yet), else None"""
+        kind = kind or three_d_kind[0]
+        if kind not in meshes_got:
             try:
-                meshes_got.append(_make_meshes().get_nowait())
+                meshes_got[kind] = _make_meshes(kind).get_nowait()
             except queue.Empty:
                 return None
-        return meshes_got[0]
+        return meshes_got[kind]
     if not args.no_3d_prebuild and "z" in ds.variables:  # once the window is up; switched to only with --3d
         QTimer.singleShot(3000, lambda: meshes_made or (log("3D: building the meshes in the background"),
                                                         _make_meshes()))
 
     def _lazy_3d(event=None):
-        if built[0] or viewer.dims.ndisplay != 3:
+        kind = three_d_kind[0]
+        if kind in built or viewer.dims.ndisplay != 3:
             return
-        built[0] = True
+        built.add(kind)
         cam = _camera(viewer)
         view = (tuple(cam.center[-2:]), cam.zoom)  # still the 2D view: connected first
         if not frames.ensure_loaded("z"):
@@ -10384,11 +10429,11 @@ def main():
         t_build = time.time()
         viewer.status = "Building the 3D view..."
         if not note_timer:  # napari's own 2D/3D button: no note from the click
-            _overlay_note("Building the 3D globe" if globe else "Building the 3D view: seafloor and land relief")
+            _overlay_note("Building the 3D globe" if globe() else "Building the 3D view: seafloor and land relief")
 
 
         def _build():
-            meshes = _meshes_ready()
+            meshes = _meshes_ready(kind)
             if meshes is None:
                 QTimer.singleShot(100, _build)
                 return
@@ -10509,7 +10554,7 @@ def main():
         made = queue.Queue()
 
         def _show():
-            meshes = _meshes_ready()
+            meshes = _meshes_ready("flat")
             if meshes is None:
                 QTimer.singleShot(100, _show)
                 return
@@ -10583,13 +10628,72 @@ def main():
             if dist <= reach and depth[i] > 0:
                 return f"seafloor depth: {depth[i]:.0f} m"
         return ""
-    if globe:
+    if globe_only:
         sea_btn.setToolTip("No seafloor on the map for a run all round the globe")
     else:
         sea_btn.setEnabled(True)
         sea_btn.clicked.connect(lambda: _set_seafloor((seafloor_state[0] + 1) % 3))
         hover_add.fallback = _depth_text
         viewer.dims.events.ndisplay.connect(lambda event: _seafloor_visible())
+
+    # the land drawn on the map, picked from the Land button's menu and built the first time (off the GUI thread)
+    land_btn = view_control.buttons["Land"]
+    def _reaches(box):  # a model's grid reaches the land's box
+        lat_min, lat_max, lon_min, lon_max = land_bounds
+        m = LAND_BOUNDS_MARGIN_DEG
+        return (box[0] <= lat_max + m and lat_min - m <= box[1]
+                and box[2] <= lon_max + m and lon_min - m <= box[3])
+    land_choices = {**viewer_io.COASTLINE_NAMES,
+                    **{key: text for key, text in (("norkyst", "Norkyst (TOPAZ5 beyond)"), ("topaz5", "TOPAZ5"))
+                       if _reaches(MODEL_LAND_BOXES[key])},
+                    **({"model": "model grid"} if args.grid_file else {}), "off": "off"}
+
+    def _land_layer(key):
+        return f"land ({viewer_io.COASTLINE_NAMES[key]})" if key in viewer_io.COASTLINE_NAMES else LAND_LAYER_NAMES[key]
+
+    def _fill_land_menu():
+        shown = next((key for key in land_choices if key != "off" and _land_layer(key) in viewer.layers
+                      and viewer.layers[_land_layer(key)].visible), "off")
+        menu = land_btn.menu()
+        menu.clear()
+        for key, text in land_choices.items():
+            action = menu.addAction(text, lambda key=key: _set_land(key))
+            action.setCheckable(True)
+            action.setChecked(key == shown)
+
+    def _set_land(key):
+        if view_control.is_busy("Land"):
+            return
+        if key == "off":
+            for name in all_land_names():
+                if name in viewer.layers:
+                    viewer.layers[name].visible = False
+            return
+        if COARSE_LAND_NAME in viewer.layers:
+            viewer.layers[COARSE_LAND_NAME].visible = True
+        kind = "gshhg" if key in viewer_io.COASTLINE_NAMES else key
+        if kind == "gshhg":
+            viewer_io.COASTLINE = key
+            LAND_LAYER_NAMES["gshhg"] = _land_layer(key)
+        made = queue.Queue()
+        threading.Thread(target=lambda: made.put(land_meshes(kind, args.grid_file)), daemon=True).start()
+        view_control.busy("Land", True)
+
+        def _add():
+            try:
+                names, meshes = made.get_nowait()
+            except queue.Empty:
+                QTimer.singleShot(100, _add)
+                return
+            view_control.busy("Land", False)
+            add_land(names, meshes)
+            if not any(n in viewer.layers for n in names):
+                view_control.status.setText(f"No {land_choices[key]} land within {LAND_BOUNDS_MARGIN_DEG:g} degree "
+                                            "of the particles: only the coarse land around")
+        _add()
+    land_btn.menu().aboutToShow.connect(_fill_land_menu)
+    land_btn.setEnabled(True)
+    viewer.dims.events.ndisplay.connect(lambda event: land_btn.setEnabled(viewer.dims.ndisplay == 2))
     time_control = TimeControl(frames.n_time, time_labels, on_frame_changed, on_stop=_on_play_stop)
     time_control_box[0] = time_control
     bind_dock("Playback", add_dock(time_control, name="Playback", area="left"))
@@ -10733,7 +10837,7 @@ def main():
             log("zen: off")
 
     view_control.zen.clicked.connect(lambda: _set_zen(True))
-    left_hidden = []  # the left panels Ctrl+B or the View panel's ◀ hid, shown again by Ctrl+B
+    left_hidden = []  # the left panels Ctrl+B or dragging their edge hid, shown again by Ctrl+B
 
     # on the map's left edge while they are hidden; the main window's child, out of its layout (napari's
     # QtViewer is a QSplitter: a child there becomes a pane)
@@ -10763,10 +10867,9 @@ def main():
         if left_hidden:
             QTimer.singleShot(0, lambda: (_place_show_left(), show_left.show()))  # once the map has widened
     show_left.clicked.connect(_toggle_left)
-    view_control.hide_left.clicked.connect(_toggle_left)
 
     class _CollapseLeft(QObject):
-        """the left panels' splitter dragged well past their minimum width: they hide (as ◀; Ctrl+B back)"""
+        """the left panels' splitter dragged well past their minimum width: they hide (as Ctrl+B; Ctrl+B or ▶ back)"""
         dragging = False
 
         def eventFilter(self, obj, event):

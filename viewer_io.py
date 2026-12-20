@@ -2350,6 +2350,52 @@ def _coarse_land_circle(bounds: tuple, *, margin_deg: float = 0.0, around_deg: f
     return vertices, faces, values
 
 
+def build_globe_land_mesh(max_edge_deg: float = 1.0):
+    """the whole world's GSHHG land simplified as the coarse land (~3 km), for the globe: (lon, lat, faces),
+    no triangle side longer than max_edge_deg (a long one cuts under the sphere's surface); cached in
+    GRID_CACHE_DIR; None without shapely >= 2.1"""
+    try:
+        import shapely
+    except ImportError:
+        return None
+    if not hasattr(shapely, "constrained_delaunay_triangles"):
+        return None
+    path = os.path.join(os.path.expanduser(GRID_CACHE_DIR), "coarse_land",
+                        f"gshhg_globe_{COARSE_LAND_TOLERANCE_DEG:g}_{max_edge_deg:g}_ccw.npz")
+    if os.path.exists(path):
+        with np.load(path) as cached:
+            return cached["lon"], cached["lat"], cached["faces"]
+    parts, _ = _coastline_polygons("gshhg")
+    land = shapely.simplify(parts, COARSE_LAND_TOLERANCE_DEG, preserve_topology=True)
+    land = shapely.get_parts(shapely.make_valid(land[~shapely.is_empty(land)]))
+    land = land[(shapely.get_type_id(land) == 3) & (shapely.area(land) > COARSE_LAND_TOLERANCE_DEG ** 2)]
+    triangles = shapely.get_parts(shapely.constrained_delaunay_triangles(
+        shapely.multipolygons(shapely.segmentize(land, max_edge_deg))))
+    tri = shapely.get_coordinates(triangles).reshape(-1, 4, 2)[:, :3]  # (n, 3 corners, lon/lat)
+    while True:  # each triangle with a long side cut in two at the middle of its longest side
+        sides = np.linalg.norm(tri - np.roll(tri, -1, axis=1), axis=2)  # side k: corner k to k + 1
+        k = sides.argmax(axis=1)
+        long = sides[np.arange(len(tri)), k] > max_edge_deg
+        if not long.any():
+            break
+        t, k = tri[long], k[long]
+        i = np.arange(len(t))
+        a, b, c = t[i, k], t[i, (k + 1) % 3], t[i, (k + 2) % 3]
+        mid = (a + b) / 2
+        tri = np.concatenate([tri[~long], np.stack([a, mid, c], axis=1), np.stack([mid, b, c], axis=1)])
+    cw = ((tri[:, 1, 0] - tri[:, 0, 0]) * (tri[:, 2, 1] - tri[:, 0, 1])
+          < (tri[:, 1, 1] - tri[:, 0, 1]) * (tri[:, 2, 0] - tri[:, 0, 0]))
+    tri[cw] = tri[cw, ::-1]  # counter-clockwise seen from outside (east x north = up), as globe_mesh's
+    points, faces = np.unique(np.round(tri.reshape(-1, 2), 6), axis=0, return_inverse=True)  # shared corners
+    lon, lat, faces = points[:, 0], points[:, 1], faces.reshape(-1, 3).astype(np.int32)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        np.savez(path, lon=lon, lat=lat, faces=faces)
+    except OSError as err:
+        MESSAGE(f"globe land not cached ({err})")
+    return lon, lat, faces
+
+
 def build_gshhg_land_mesh(bounds: tuple, *, margin_deg: float = 0.0) -> tuple:
     """Land from roaring_landmask (COASTLINE: GSHHG or OSM), as build_land_mesh: its exact
     polygons, or (shapely < 2.1) an equal-area raster of ~600 cells across bounds"""
