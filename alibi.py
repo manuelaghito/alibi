@@ -5014,7 +5014,10 @@ def on_point_click(points_layer, get_current_rows, get_selected_rows, set_select
                 half_px = np.maximum(np.asarray(points_layer.size, dtype=float) / 2, CLICK_PICK_PX)
                 value = viewer_io.nearest_on_ray(world, np.asarray(event.position)[-3:],
                                                  np.asarray(event.view_direction)[-3:], half_px / event.camera_zoom)
+                log(f"3D click: {len(world)} particles, picked {value}")
             else:
+                if points3d is not None:
+                    log(f"3D click: {len(points3d.data)} particles in 3D, {len(points_layer.data)} on the map")
                 # Not points_layer.get_value(): it reads .size as data units, but
                 # these markers are in screen pixels (see _use_fixed_pixel_size in
                 # main()). Same square hit box and last-drawn-wins, in pixels.
