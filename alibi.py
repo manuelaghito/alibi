@@ -10287,7 +10287,13 @@ def main():
             note_timer.pop().stop()
         try:
             canvas = getattr(viewer, "canvas", None)  # napari >= 0.9; text_overlay before (deprecated)
-            overlay = canvas.overlays.text if canvas is not None else viewer.text_overlay
+            if canvas is None:
+                overlay = viewer.text_overlay
+            else:  # its own: napari's text overlay is the status box bottom left, rewritten at every frame
+                if "note" not in canvas.overlays:
+                    from napari.components.overlays import TextOverlay
+                    canvas.overlays["note"] = TextOverlay()
+                overlay = canvas.overlays["note"]
             overlay.text = text or ""
             overlay.position = "top_left"
             overlay.font_size = 14
@@ -10297,6 +10303,7 @@ def main():
             log(f"3D: no text overlay ({err})")
             return
         if text:
+            viewer.window._qt_viewer.canvas.native.repaint()  # drawn now: the switch after it blocks the window
             dots = [0]
 
             def _tick():
