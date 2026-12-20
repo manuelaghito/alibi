@@ -146,6 +146,7 @@ positions instead of 57.
 | `--projection` | `auto` (default: equal-area centred on the particles), `latlon`, or any pyproj CRS, e.g. `EPSG:3575` |
 | `--3d [EXAG]` | Start in the 3D view (the View panel's 2D button goes back to the map): particles and their trajectories at their depth, with land relief and the seafloor (ETOPO1, downloaded once; within Norkyst v3 and TOPAZ5 their own seafloor); depth exaggerated EXAG times (default 30, 10 with `--demo`; adjustable in the 3D panel); without it, built in the background at start and shown with the View panel's 3D button (or napari's 2D/3D button) |
 | `--no-3d-prebuild` | Don't build the 3D view in the background at start; it is built at the first switch to 3D instead |
+| `--see-through` | 3D: a faint copy of the particles over the seafloor, showing the particles the drawn seafloor hides (e.g. in narrow fjords, where it is shallower than the model's); heavier while playing |
 | `--show-osm`, `--show-reader-coverage` | OSM coastline contour; outline of each reader's coverage |
 | `--show-bathymetry` | Seafloor depth (`--grid norkyst`) |
 

@@ -1645,6 +1645,10 @@ def parse_args():
     p.add_argument("--no-3d-prebuild", action="store_true",
                    help="Don't build the 3D view's seafloor and land relief in the background at start "
                         "(built at the first switch to 3D instead)")
+    p.add_argument("--see-through", action="store_true",
+                   help="3D: a faint copy of the particles over the seafloor, showing the particles the drawn "
+                        "seafloor hides (e.g. in narrow fjords, where it is shallower than the model's); "
+                        "heavier while playing")
     p.add_argument("--show-bathymetry", action="store_true",
                    help="Add a seafloor-depth backdrop layer (Norkyst's own "
                         "native grid bathymetry, --grid norkyst only; "
@@ -6353,7 +6357,8 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     marker3d = napari.layers.Points(np.empty((0, 3)), name="selected particle 3D", face_color="red",
                                     border_color="black", border_width=0.1, size=args.point_size,
                                     blending="translucent_no_depth")
-    layers.extend([points3d, through3d, marker3d])
+    particles3d = [points3d, through3d] if args.see_through else [points3d]
+    layers.extend([*particles3d, marker3d])
     # the start positions (the selected particles' stars, all start positions) at their start depth, the same way;
     # shown in 3D as their map layer is in 2D: [map layer, its rows, 3D layer, map data shown]
     starts3d = []
@@ -6649,7 +6654,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             face = np.array(points_layer.face_color, dtype=float)
             if tint.isChecked():
                 face = depth_tinted(face, z, tint_depth)
-        for layer in (points3d, through3d):
+        for layer in particles3d:
             ev = layer.events
             with contextlib.ExitStack() as stack:
                 for name in ("data", "size", "face_color", "border_color", "border_width"):
@@ -6770,7 +6775,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     def _points_on_top():
         """particles 3D drawn last, their faint copy (without the depth test) after them, the selected one's dot
         last"""
-        for layer in (points3d, through3d, *(entry[2] for entry in starts3d), marker3d):
+        for layer in (*particles3d, *(entry[2] for entry in starts3d), marker3d):
             if layer in viewer.layers and viewer.layers.index(layer) != len(viewer.layers) - 1:
                 viewer.layers.move(viewer.layers.index(layer), len(viewer.layers))
 
