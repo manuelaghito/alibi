@@ -1070,6 +1070,15 @@ def land_detail_m(vertices, faces):
     return float(np.median(np.hypot(dlat, dlon)) * 111_000)
 
 
+BACKDROP_LAYERS = ("seafloor (map, ETOPO1)", "seafloor (map)", "depth lines", "bathymetry")  # bottom up
+
+
+def backdrop_to_bottom(viewer):
+    """the seafloor drawn on the map (and --show-bathymetry's) under everything else: land, concentration"""
+    for k, name in enumerate(n for n in BACKDROP_LAYERS if n in viewer.layers):
+        viewer.layers.move(viewer.layers.index(name), k)
+
+
 def sort_land_layers(viewer):
     """The land layers together, coarsest at the bottom, so a coarse mask (TOPAZ) never hides a finer one"""
     layers = [viewer.layers[n] for n in all_land_names() if n in viewer.layers]
@@ -9206,8 +9215,7 @@ def main():
             if _i > _below:
                 viewer.layers.move(_i, _below)
                 _below += 1
-        if "bathymetry" in viewer.layers:
-            viewer.layers.move(viewer.layers.index("bathymetry"), 0)
+        backdrop_to_bottom(viewer)
 
     hover_add = _setup_hover_readout(viewer, hover_layers)
 
@@ -9872,8 +9880,7 @@ def main():
                     if i > below:
                         viewer.layers.move(i, below)
                         below += 1
-            if "bathymetry" in viewer.layers:
-                viewer.layers.move(viewer.layers.index("bathymetry"), 0)
+            backdrop_to_bottom(viewer)
             groups = dict(_colorbar_groups)
             for role, key, units in (("Water", "water", WATER_CONCENTRATION_UNITS),
                                      ("Sediment", "sediment", SEDIMENT_CONCENTRATION_UNITS)):
@@ -10473,7 +10480,8 @@ def main():
                     (np.column_stack([row, col]), faces, depth), name="seafloor (map)" if k == 0 else
                     "seafloor (map, ETOPO1)", colormap=NapariColormap(SEA_DEPTH_COLORS, name="sea depth (map)"),
                     gamma=SEA_DEPTH_GAMMA, contrast_limits=(0.0, deep)))
-                viewer.layers.insert(0, seafloor_2d[-1])  # under the land and everything else; ETOPO1 under Norkyst
+                viewer.layers.insert(0, seafloor_2d[-1])
+            backdrop_to_bottom(viewer)
             log(f"seafloor on the map ({seafloor_source[0]}): "
                 f"{sum(len(p[3]) for p in seafloor_parts)} faces, colours to {deep:.0f} m")
             _lines()
@@ -10499,7 +10507,8 @@ def main():
             depth_lines.append(keep_screen_width(viewer, napari.layers.Vectors(
                 segments, name="depth lines", edge_color=np.concatenate([p[1] for p in parts]),
                 vector_style="line"), 1.0))
-            viewer.layers.insert(len(seafloor_2d), depth_lines[0])
+            viewer.layers.insert(0, depth_lines[0])
+            backdrop_to_bottom(viewer)
             _seafloor_visible()
             log(f"depth lines at {', '.join(f'{v:g}' for v in max((p[2] for p in parts), key=len))} m: "
                 f"{len(segments)} segments")
