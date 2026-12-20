@@ -4214,6 +4214,8 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
             # already fixed once for the concentration mesh layers'
             # vertex_values (see that fix's own comment) -- same blocker
             # pattern applied here.
+            if starts:  # its data event is blocked below, which would otherwise list it
+                list_when_used.now(start_layer)
             with start_layer.events.data.blocker():
                 if starts:
                     start_layer.data = np.array(starts)
