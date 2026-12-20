@@ -3817,7 +3817,11 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         fixed pixel sizes (see _use_fixed_pixel_size in main()).
         """
         zoom = camera.zoom
-        return 1.0 / zoom if zoom > 0 else 1.0
+        if not zoom > 0:
+            return 1.0
+        # zoomed in past ~50 m per pixel, the lines grow a little (up to 1.6 times: the arrow stays narrower than
+        # the particle) so they do not look thin
+        return min(max(zoom / 2.0, 1.0) ** 0.5, 1.6) / zoom
 
     def _sizes(rows):
         base_size = points_layer.current_size
@@ -4522,8 +4526,8 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         _update_path_style()
 
     def _update_path_style():
-        if velocity_arrow_layer is not None:  # as thick as the trajectory, with the particle size
-            velocity_arrow_layer.edge_width = points_layer.current_size * _zoom_size_scale() * 0.25
+        if velocity_arrow_layer is not None:  # 1.75 times the trajectory's width, with the particle size
+            velocity_arrow_layer.edge_width = points_layer.current_size * _zoom_size_scale() * 0.25 * 1.75
         if len(path_layer.data) > 0:
             base_width = points_layer.current_size * _zoom_size_scale() * 0.25
             if state["focus_mode"] == "group" and len(state["selected_rows"]) > 0:
@@ -4542,6 +4546,9 @@ def make_selection_state(points_layer, path_layer, start_layer, selected_marker_
         """What a zoom actually has to change: marker sizes and borders are
         fixed pixels, so only the path width (in data units) follows it."""
         _update_path_style()
+        log(f"zoom {camera.zoom:.3g}: selected path {np.max(path_layer.edge_width, initial=0) * camera.zoom:.2f} px, "
+            f"arrow {(velocity_arrow_layer.edge_width if velocity_arrow_layer is not None else 0) * camera.zoom:.2f} px",
+            verbose=True)
 
     def set_color_by(var, log_scale=False, colormap="viridis"):
         """var=None -> back to the fixed orange/dim/highlight scheme.
@@ -9358,7 +9365,7 @@ def main():
     velocity_arrow_layer = list_when_used(viewer, napari.layers.Vectors(
         np.empty((0, 2, 2)), name="particle velocity", edge_color="magenta", edge_width=2.0,
         vector_style="arrow",
-    ))
+    ), below="particles")
     _has_velocity_vars = "x_sea_water_velocity" in ds.variables and "y_sea_water_velocity" in ds.variables
     if not _has_velocity_vars:
         def get_velocity_for_rows(rows, t_index):
