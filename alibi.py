@@ -1071,7 +1071,8 @@ def land_detail_m(vertices, faces):
     return float(np.median(np.hypot(dlat, dlon)) * 111_000)
 
 
-BACKDROP_LAYERS = ("seafloor (map, ETOPO1)", "seafloor (map)", "depth lines", "bathymetry")  # bottom up
+BACKDROP_LAYERS = ("seafloor (map, around)", "seafloor (map, ETOPO1)", "seafloor (map)", "depth lines",
+                   "bathymetry")  # bottom up
 
 
 def backdrop_to_bottom(viewer):
@@ -10369,6 +10370,7 @@ def main():
     # Norkyst has no sea (e.g. the Baltic); a second click adds depth lines, a third hides both
     seafloor_2d, depth_lines, seafloor_state, seafloor_source = [], [], [0], [""]
     seafloor_parts = []  # [(row, col, depth, faces, KD-tree of the points, reach, faces for the lines)], Norkyst first
+    around_part = []  # the coarse land's area: ETOPO1 coarser, last in seafloor_parts, under the others
     sea_btn = view_control.buttons["Seafloor"]
 
     def _seafloor_visible():
@@ -10383,8 +10385,46 @@ def main():
                           if seafloor_2d and seafloor_state[0] > 0 and on_map else "")
         sea_btn.setText("Depth lines" if seafloor_state[0] == 2 else "Seafloor")
 
+    def _around_box():
+        """lat/lon box of the coarse land around (see viewer_io.build_coarse_land_mesh)"""
+        lat_min, lat_max, lon_min, lon_max = land_bounds
+        d = min(coarse_deg, 170.0)
+        if d < viewer_io.COARSE_LAND_CIRCLE_FROM_DEG:
+            box = (lat_min - d / 2, lat_max + d / 2, lon_min - d, lon_max + d)
+        else:
+            lat_c, lon_c = 0.5 * (lat_min + lat_max), 0.5 * (lon_min + lon_max)
+            half = (180.0 if d >= 90.0 - abs(lat_c)
+                    else np.degrees(np.arcsin(np.sin(np.radians(d)) / np.cos(np.radians(lat_c)))))
+            box = (lat_c - d, lat_c + d, lon_c - half, lon_c + half)
+        return max(box[0], -89.0), min(box[1], 89.0), max(box[2], -180.0), min(box[3], 180.0)
+
     def _make_seafloor_parts(sea):
-        """off the GUI thread: seafloor_parts and the source text"""
+        """off the GUI thread: seafloor_parts (and ETOPO1's in the coarse land's area) and the source text"""
+        from scipy.spatial import cKDTree
+        source = _detailed_seafloor_parts(sea)
+        if coarse_deg <= 0:
+            return source
+        try:
+            a_lon, a_lat, a_depth, a_faces = viewer_io.build_etopo_seafloor(_around_box(), max_vertices=600_000)
+        except Exception as err:
+            log(f"seafloor on the map: no ETOPO1 around ({err})")
+            return source
+        lat0, lat1, lon0, lon1 = _around_box()  # ETOPO1's is read in whole degrees: cut to the coarse land's
+        inside = (a_lat >= lat0) & (a_lat <= lat1) & (a_lon >= lon0) & (a_lon <= lon1)
+        a_row, a_col = to_display_xy(a_lon, a_lat, projection)
+        a_faces = a_faces[(inside & np.isfinite(a_row) & np.isfinite(a_col))[a_faces].all(axis=1)]
+        wet = [np.column_stack([p[0], p[1]])[p[2] > 0] for p in seafloor_parts]
+        # under the finer seafloor (no gap at its edge); its depth lines only beyond it
+        beyond = viewer_io.faces_beyond(np.concatenate(wet), np.column_stack([a_row, a_col]), a_faces,
+                                        seafloor_parts[-1][5] / 2)
+        points = np.column_stack([a_row, a_col])
+        spacing = np.median(np.linalg.norm(points[a_faces[:1000, 0]] - points[a_faces[:1000, 1]], axis=1))
+        seafloor_parts.append((a_row, a_col, a_depth, a_faces, cKDTree(points), 2 * spacing, beyond))
+        around_part.append(len(seafloor_parts) - 1)
+        return f"{source}, ETOPO1 around"
+
+    def _detailed_seafloor_parts(sea):
+        """seafloor_parts within the detailed land's area, and their source text"""
         from scipy.spatial import cKDTree
 
         def part(lon, lat, depth, faces):
@@ -10447,12 +10487,13 @@ def main():
             except queue.Empty:
                 QTimer.singleShot(100, _add_layers)
                 return
-            depth = np.concatenate([p[2] for p in seafloor_parts])
+            # the colours' range from the particles' area, not the ocean around
+            depth = np.concatenate([p[2] for k, p in enumerate(seafloor_parts) if k not in around_part])
             deep = float(np.percentile(depth[depth > 0], 99)) if np.any(depth > 0) else 1.0
             for k, (row, col, depth, faces, *_) in enumerate(seafloor_parts):
                 seafloor_2d.append(napari.layers.Surface(
                     (np.column_stack([row, col]), faces, depth), name="seafloor (map)" if k == 0 else
-                    "seafloor (map, ETOPO1)", colormap=NapariColormap(SEA_DEPTH_COLORS, name="sea depth (map)"),
+                    "seafloor (map, around)" if k in around_part else "seafloor (map, ETOPO1)", colormap=NapariColormap(SEA_DEPTH_COLORS, name="sea depth (map)"),
                     gamma=SEA_DEPTH_GAMMA, contrast_limits=(0.0, deep)))
                 viewer.layers.insert(0, seafloor_2d[-1])
             backdrop_to_bottom(viewer)
