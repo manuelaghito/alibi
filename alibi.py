@@ -6229,7 +6229,7 @@ LAND_3D_COLORS = [[0.74, 0.62, 0.38, 1.0], [0.56, 0.40, 0.22, 1.0], [0.34, 0.22,
 def meshes_3d(args, land_bounds, land):
     """_meshes_3d, kept in viewer_io.GRID_CACHE_DIR per box, land and coarse land (~11 s to make)"""
     parts = [[round(float(x), 6) for x in land_bounds], land, LAND_BOUNDS_MARGIN_DEG, coarse_land_deg(args),
-             viewer_io.COASTLINE if land == "gshhg" else None, 7]
+             viewer_io.COASTLINE if land == "gshhg" else None, 8]
     key = hashlib.sha1(json.dumps(parts).encode()).hexdigest()[:16]
     # pickled: index is (step, i, j); written and read by alibi only, in the user's own cache folder
     path = os.path.join(viewer_io.GRID_CACHE_DIR, f"meshes_3d_{key}.pkl")

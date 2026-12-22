@@ -2642,9 +2642,10 @@ def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float
     grid the land is its land (depth 0), raised to the ETOPO heights, so the coastline is the
     model's. With outer_grid, a model grid around it (lat, lon, depth, NaN on land; TOPAZ): the same
     beyond sea_grid, and outer_sea its seafloor there as (lon, lat, depth, faces). ETOPO's own land
-    only outside both. With coast (a roaring_landmask: GSHHG or OSM), the land is ETOPO's triangles
-    wholly on that coast's land instead, their corners next to its sea at 1 m: the fine coastline drawn
-    flat at sea level stays in front. cache_as (the coast's name), without sea_grid and outer_grid:
+    only outside both. With coast (a roaring_landmask: GSHHG or OSM), beyond sea_grid the land is ETOPO's
+    triangles wholly on that coast's land instead (not outer_grid's), their corners next to its sea at 1 m:
+    the fine coastline drawn flat at sea level stays in front. Within sea_grid it stays the grid's, as its
+    seafloor (ETOPO's corners missed the fjords between them: the relief covered them). cache_as (the coast's name), without sea_grid and outer_grid:
     kept in GRID_CACHE_DIR."""
     if cache_as is not None and sea_grid is None and outer_grid is None:
         key = hashlib.sha1(json.dumps([[round(float(v), 4) for v in bounds], margin_deg, step_deg,
@@ -2742,17 +2743,16 @@ def build_land_relief(bounds: tuple, *, margin_deg: float = 0.0, step_deg: float
             o_faces = np.concatenate([np.column_stack([a, b, d]), np.column_stack([a, d, c])])
             o_lat, o_lon, o_land = o_lat.ravel(), o_lon.ravel(), np.isnan(o_depth).ravel()
             o_faces = o_faces[~norkyst_faces(o_lon, o_lat, o_faces)]
-            parts.append((o_lon, o_lat, raised(o_lon, o_lat, o_land), o_faces[o_land[o_faces].any(axis=1)]))
             outer_sea = (o_lon, o_lat, np.nan_to_num(o_depth.ravel()).astype(np.float32),
                          o_faces[(~o_land)[o_faces].any(axis=1)].astype(np.int32))
-            covers.append(covered_by(o_lon, o_lat))
+            if coast is None:
+                parts.append((o_lon, o_lat, raised(o_lon, o_lat, o_land), o_faces[o_land[o_faces].any(axis=1)]))
+                covers.append(covered_by(o_lon, o_lat))
     # ETOPO triangles within the Norkyst mesh or all within TOPAZ's cover go
     drop = norkyst_faces(lon, lat, faces)
     for cover in covers:
         drop |= cover(lon, lat)[faces].all(axis=1)
     parts.append((lon, lat, height, faces[~drop]))
-    if coast is not None:  # the coast's land everywhere, the models only for the seafloor
-        parts = [(lon, lat, height, faces)]
     offsets = np.cumsum([0] + [len(p[0]) for p in parts[:-1]])
     return (np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts]),
             np.concatenate([p[2] for p in parts]),
