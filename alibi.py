@@ -8716,7 +8716,14 @@ def main():
         return viewer_io.build_gshhg_land_mesh(land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG)
 
     log(f"Building land ({land})...", show=True)
-    vertices, faces, values = build_land(land, args.grid_file)
+    try:
+        vertices, faces, values = build_land(land, args.grid_file)
+    except (Exception, SystemExit) as err:  # e.g. offline, the model's grid never downloaded
+        if land == "gshhg":
+            raise
+        log(f"Land ({land}) not available ({type(err).__name__}: {err}); GSHHG land instead", show=True)
+        land = "gshhg"
+        vertices, faces, values = build_land(land, args.grid_file)
     log(f"Land backdrop ({land}) built: {len(vertices)} vertices, {len(faces)} faces (bounds={land_bounds})")
 
     # Title the window with the RUN FOLDER name (args.input.parent), not
@@ -8798,7 +8805,7 @@ def main():
                     try:
                         grid_rings[kind] = viewer_io.detailed_grid_rings(
                             (kind,), args.grid_file, land_bounds, LAND_BOUNDS_MARGIN_DEG)[0]
-                    except Exception as err:
+                    except (Exception, SystemExit) as err:  # SystemExit: a grid not reachable
                         log(f"Coarse land: no {kind} grid outline ({type(err).__name__}: {err})")
                         grid_rings[kind] = None
             covered = [grid_rings[k] for k in sorted(kinds)]
@@ -8857,7 +8864,7 @@ def main():
                 metadata={"land_detail_m": land_detail_m(topaz_vertices, topaz_faces)},
             )
         log(f"TOPAZ land mesh built: {len(topaz_vertices)} vertices, {len(topaz_faces)} faces")
-    except Exception as err:
+    except (Exception, SystemExit) as err:  # SystemExit: a grid not reachable
         log(f"TOPAZ land mesh skipped ({type(err).__name__}: {err})")
 
     mesh_vertices = np.column_stack(to_display_xy(vertices[:, 1], vertices[:, 0], projection))
@@ -8882,7 +8889,7 @@ def main():
             log(f"Building {name}...", show=True)
             land_v, land_f, land_vals = build_land("gshhg" if coastline else kind, args.grid_file)
             detail = land_detail_m(land_v, land_f)
-        except Exception as err:
+        except (Exception, SystemExit) as err:  # SystemExit: a grid not reachable
             log(f"{name} skipped ({type(err).__name__}: {err})")
             continue
         finally:
@@ -8973,17 +8980,21 @@ def main():
         if args.grid != "norkyst":
             log("--show-bathymetry ignored: only supported for --grid norkyst")
         else:
-            bathy_vertices, bathy_faces, bathy_values = viewer_io.build_bathymetry_mesh(
-                land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG
-            )
-            bathy_mesh_vertices = np.column_stack(
-                to_display_xy(bathy_vertices[:, 1], bathy_vertices[:, 0], projection)
-            )
-            viewer.add_surface(
-                (bathy_mesh_vertices, bathy_faces, bathy_values), name="bathymetry",
-                colormap="viridis", opacity=0.8,
-            )
-            log(f"Bathymetry mesh built: {len(bathy_vertices)} vertices, {len(bathy_faces)} faces")
+            try:
+                bathy_vertices, bathy_faces, bathy_values = viewer_io.build_bathymetry_mesh(
+                    land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG
+                )
+            except (Exception, SystemExit) as err:  # e.g. offline, the Norkyst grid never downloaded
+                log(f"--show-bathymetry: not available ({type(err).__name__}: {err})", show=True)
+            else:
+                bathy_mesh_vertices = np.column_stack(
+                    to_display_xy(bathy_vertices[:, 1], bathy_vertices[:, 0], projection)
+                )
+                viewer.add_surface(
+                    (bathy_mesh_vertices, bathy_faces, bathy_values), name="bathymetry",
+                    colormap="viridis", opacity=0.8,
+                )
+                log(f"Bathymetry mesh built: {len(bathy_vertices)} vertices, {len(bathy_faces)} faces")
 
     # OpenStreetMap coastline CONTOUR: an optional reference overlay (real
     # coastline geometry, not a filled model grid) to compare against the
@@ -9821,7 +9832,7 @@ def main():
                     meshes[name] = (clip_land(viewer_io.build_topaz_land_mesh(
                         land_bounds, margin_deg=LAND_BOUNDS_MARGIN_DEG), land_bounds, LAND_BOUNDS_MARGIN_DEG)
                         if name == "land (TOPAZ5 beyond Norkyst)" else build_land(kind, grid_file))
-                except Exception as err:
+                except (Exception, SystemExit) as err:  # SystemExit: a grid not reachable
                     log(f"{name} skipped ({type(err).__name__}: {err})")
         return names, meshes
 

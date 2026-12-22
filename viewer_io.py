@@ -1639,6 +1639,14 @@ _REUSED = set()  # cached grid paths already announced
 THREDDS_RETRY_WAITS_S = _cfg("THREDDS_RETRY_WAITS_S")  # before each try; a sleeping server often answers the 2nd or 3rd
 
 
+def offline(err) -> bool:
+    """whether err says this machine is offline (no name lookup), not that a server did not answer"""
+    import socket
+    import urllib.error
+    reason = err.reason if isinstance(err, urllib.error.URLError) else err
+    return isinstance(reason, socket.gaierror)
+
+
 def _cached_download(name, url, build, timeout_s=300):
     """Path of GRID_CACHE_DIR/name, written first by build(url) -> xr.Dataset when not there.
     A THREDDS server can need waking up: each try first pings the dataset's .das (small), then
@@ -1665,13 +1673,15 @@ def _cached_download(name, url, build, timeout_s=300):
                 grid = _run_with_timeout(lambda: build(url), timeout_s)
             except Exception as err:
                 error = f"{type(err).__name__}: {err}"[:200]
+                if offline(err):  # no use waiting for the next try
+                    break
                 continue
             grid.to_netcdf(path + ".tmp", encoding={v: {"zlib": True} for v in grid.data_vars})
             os.replace(path + ".tmp", path)
             MESSAGE(f"  {name}: saved to {path}")
             return path
     raise SystemExit(f"{name}: no local grid file and THREDDS ({url}) did not answer after "
-                     f"{len(THREDDS_RETRY_WAITS_S)} tries ({error}). Try again later, or set the local grid "
+                     f"{attempt} {'try' if attempt == 1 else 'tries'} ({error}). Try again later, or set the local grid "
                      "file in the config ([grids], see config/example.toml), or use another grid/land "
                      "(--grid auto, --land gshhg).")
 
@@ -2941,16 +2951,6 @@ def seafloor_coast_mesh(lon, lat, depth, index, edge: float = 0.05) -> tuple:
     return v[0], v[1], v[2].astype(np.float32), np.concatenate(faces).astype(np.int32), (step, v[3], v[4])
 
 
-# Same URL skip_readers.py's _topaz_reader uses for "topaz5". model_depth
-# (standard_name sea_floor_depth_below_sea_level) is TOPAZ's own bathymetry
-# field -- land = model_depth <= 0, the exact derivation
-# skip_readers.py's TOPAZ branch activates via
-# land_binary_mask_from_ocean_depth for the real OpenDrift run's fallback
-# landmask outside Norkyst's coverage (e.g. Svalbard). This mirrors that
-# here so the viewer's land backdrop matches what the simulation actually
-# used.
-TOPAZ5_URL = _cfg("TOPAZ5_URL")
-
 def detail_land_relief(lon, lat, depth, index) -> tuple:
     """The land of build_seafloor_surface's mesh (with_index's index) raised to ETOPO1's heights (every
     1 arc-minute), for the 3D view's seafloor detail: (lon, lat, height, faces), height in m, the land
@@ -2977,6 +2977,16 @@ def detail_land_relief(lon, lat, depth, index) -> tuple:
     faces = np.concatenate([np.column_stack([tl, tr, br]), np.column_stack([tl, br, bl])]).astype(np.int32)
     return c_lon.ravel(), c_lat.ravel(), height.ravel().astype(np.float32), faces
 
+
+# Same URL skip_readers.py's _topaz_reader uses for "topaz5". model_depth
+# (standard_name sea_floor_depth_below_sea_level) is TOPAZ's own bathymetry
+# field -- land = model_depth <= 0, the exact derivation
+# skip_readers.py's TOPAZ branch activates via
+# land_binary_mask_from_ocean_depth for the real OpenDrift run's fallback
+# landmask outside Norkyst's coverage (e.g. Svalbard). This mirrors that
+# here so the viewer's land backdrop matches what the simulation actually
+# used.
+TOPAZ5_URL = _cfg("TOPAZ5_URL")
 
 # Static grid file written by skip/TOPAZ/download_topaz_thredds.py's local
 # mirror (same convention as skip_readers.py's TOPAZ_LOCAL_DIR). Preferred
