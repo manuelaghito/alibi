@@ -1130,6 +1130,8 @@ def row_min_max(arr) -> tuple:
 
 def load_compact(ds: xr.Dataset, on_progress=None) -> tuple:
     """ds's lon and lat as Ragged, read a block of rows at a time (the full arrays never in memory)"""
+    if "lon" in ds.attrs.get("odv_ragged", {}):  # held compact already (Parcels)
+        return ds.attrs["odv_ragged"]["lon"], ds.attrs["odv_ragged"]["lat"]
     n_rows, n_time = ds.sizes["trajectory"], ds.sizes["time"]
     chunks = ds["lon"].encoding.get("chunksizes")
     chunk_rows = int(chunks[ds["lon"].dims.index("trajectory")]) if chunks else 4096
@@ -1461,6 +1463,8 @@ class PerFrameParticles:
         spans = self.lon.spans
 
         def packed(name):
+            if name in self._ds.attrs.get("odv_ragged", {}):
+                return self._ds.attrs["odv_ragged"][name].values
             values = _read_parallel(self._ds, (name,), "pack", spans=spans)
             return values if values is not None else pack_like(spans, lambda r: read(self._ds, name, rows=r))
 

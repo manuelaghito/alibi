@@ -8389,6 +8389,12 @@ def main():
         ds = parcels_io.open_parcels(args.input, step_hours=args.output_step, every=args.every,
                                      start=args.start, end=args.end)
         args.subset_key = {"subset": (args.start, args.end, args.output_step, args.every, str(args.input))}
+        lon = ds.attrs["odv_ragged"]["lon"]
+        fill = lon.spans.n_values / lon.size
+        args.compact = 8 * lon.size > 1e9 and fill < 0.5
+        if args.compact:
+            log(f"Particles in {fill:.0%} of the (particle, output time) slots: kept compact, each particle's "
+                f"active output times only")
     elif ladim_io.ladim_files(args.input):
         ds = ladim_io.open_ladim(args.input, step_hours=args.output_step or 1, every=args.every,
                                  grid_file=args.grid_file, start=args.start, end=args.end)
