@@ -26,5 +26,9 @@ dir = "~/.cache/alibi"  # downloaded grids; concentration caches of read-only ou
 concentration = "auto"  # the viewer's concentration caches: "output" (next to the run's files), "local"
                         # (in dir), or "auto": local when the run's folder is on a network filesystem
 
+[performance]
+cores = 0               # processes reading the particles, threads building the concentration maps;
+                        # 0 = half the CPUs, at most 8
+
 [land]
 coarse_around_deg = 10  # coarse GSHHG land in a lon/lat box this many degrees beyond the particles east-west, half north-south (from 45: a circle around them); 0: none

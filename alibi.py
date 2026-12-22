@@ -5825,7 +5825,9 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                     {"out": out, "stats": so_far, "keep": visited.copy(), "ready": ready.copy()})),
             )
             timing = {"loading z, mass, specie": loading, **stats.pop("timing", {})}
-            log("concentration panel: time per step: " + ", ".join(f"{k} {v:.1f} s" for k, v in timing.items()))
+            log(f"concentration panel: time per step ({viewer_io.CORES} cores, "
+                f"{100 * stats.pop('filled_slots', 1.0):.0f}% of the slots hold a particle): "
+                + ", ".join(f"{k} {v:.1f} s" for k, v in timing.items()))
             return {"out": out, "stats": stats, "cache_path": path, "cached": False, "keep": _visited_cells(out[4]),
                     "particle_filter": particle_filter, "bounds": grid_bounds}
 

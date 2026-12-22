@@ -45,6 +45,9 @@ DEFAULTS = {
         # "auto" local when the run's folder is on a network filesystem (NFS, GPFS...), else next to it
         "concentration": "auto",
     },
+    "performance": {
+        "cores": 0,  # processes reading the particles, threads building the concentration maps; 0: half the CPUs, at most 8
+    },
     "land": {
         "coarse_around_deg": 10,  # coarse GSHHG land in a lon/lat box this many degrees beyond the particles east-west, half north-south (from 45: a circle around them); 0: none
     },

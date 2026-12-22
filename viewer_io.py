@@ -56,9 +56,11 @@ def _cfg(name):
 def apply_config(path=None):
     """Re-read the settings (path: a config file, else alibi_config's usual lookup) into the
     module's site paths/URLs; returns the file they came from (None: the defaults)"""
+    global CORES
     alibi_config.load(path)
     for name in _CONFIG_NAMES:
         globals()[name] = _cfg(name)
+    CORES = _cores()
     return alibi_config.source()
 
 REQUIRED_PID_VARS = ("pid_worker", "pid_chunk", "pid_seq")
@@ -359,9 +361,16 @@ def read(ds: xr.Dataset, var: str, rows=slice(None), times=slice(None)) -> np.nd
     return np.concatenate(parts) if len(parts) > 1 else parts[0]
 
 
-# cores the heavy steps (reading the particles, the concentration maps' cell search) may use: half of
-# this machine's, at most 8
-CORES = max(1, min(8, len(os.sched_getaffinity(0)) // 2 if hasattr(os, "sched_getaffinity") else 1))
+def _cores():
+    """cores the heavy steps (reading the particles, the concentration maps) may use: the config's
+    [performance] cores, 0: half of this machine's, at most 8"""
+    cores = alibi_config.settings()["performance"]["cores"]
+    if cores:
+        return max(1, int(cores))
+    return max(1, min(8, len(os.sched_getaffinity(0)) // 2 if hasattr(os, "sched_getaffinity") else 1))
+
+
+CORES = _cores()
 PAR_READ = os.path.join(os.path.dirname(os.path.abspath(__file__)), "par_read.py")
 
 
@@ -4152,6 +4161,27 @@ def _build_model_grid_mesh_geometry(source: str, bounds: tuple = None, visited=N
     }
 
 
+def _regular_lookup(x_edges, y_edges, jj, ii):
+    """(x_edges, y_edges, mesh cell of each grid cell, -1 for none) when the edges are evenly spaced, else None"""
+    if not all(np.allclose(np.diff(e), e[1] - e[0]) for e in (x_edges, y_edges)):
+        return None
+    index = np.full((len(y_edges) - 1, len(x_edges) - 1), -1, dtype=np.int32)
+    index[jj, ii] = np.arange(len(jj), dtype=np.int32)
+    return np.asarray(x_edges, dtype=float), np.asarray(y_edges, dtype=float), index
+
+
+def _regular_cells(lookup, x, y):
+    """the mesh cell of each projected position on a regular grid (_regular_lookup), -1 outside its cells"""
+    x_edges, y_edges, index = lookup
+    with np.errstate(invalid="ignore"):
+        ix = np.floor((x - x_edges[0]) / (x_edges[1] - x_edges[0]))
+        iy = np.floor((y - y_edges[0]) / (y_edges[1] - y_edges[0]))
+        inside = (ix >= 0) & (ix < index.shape[1]) & (iy >= 0) & (iy < index.shape[0])
+    cells = np.full(len(x), -1, dtype=np.intp)
+    cells[inside] = index[iy[inside].astype(np.intp), ix[inside].astype(np.intp)]
+    return cells
+
+
 def _build_regular_grid_mesh_geometry(grid: str, bounds: tuple = None, res_m: float = None,
                                       visited=None) -> dict:
     """build_concentration_mesh_geometry for a REGULAR projected grid
@@ -4215,6 +4245,7 @@ def _build_regular_grid_mesh_geometry(grid: str, bounds: tuple = None, res_m: fl
         # Not a native curvilinear grid -- i0/j0 unused (native-index cell
         # assignment is norkyst-only), kept for dict-contract consistency.
         "i0": 0, "j0": 0,
+        "regular": _regular_lookup(x_edges, y_edges, jj, ii),
         # for export: the full grid, and where each cell sits in it
         "grid_shape": sea_mask.shape, "grid_index": (jj, ii), "grid_x": x, "grid_y": y,
         "grid_x_edges": x_edges, "grid_y_edges": y_edges,
@@ -4981,9 +5012,19 @@ def build_concentration_mesh_stack(
             step = max(1_000_000, n // 20 + 1)
             dist = np.empty(n)
             cell_idx = np.empty(n, dtype=np.intp)
+            lookup = geo.get("regular")
             for i in range(0, n, step):
                 x_c, y_c = geo["transformer"].transform(lon_f[i:i + step], lat_f[i:i + step])
-                dist[i:i + step], cell_idx[i:i + step] = tree.query(np.column_stack([x_c, y_c]), workers=workers)
+                if lookup is None:
+                    dist[i:i + step], cell_idx[i:i + step] = tree.query(np.column_stack([x_c, y_c]), workers=workers)
+                    continue
+                # a regular grid: the cell holding the particle; the KD-tree only off the mesh's cells (land)
+                cells = _regular_cells(lookup, x_c, y_c)
+                d = np.zeros(len(cells))
+                off = np.nonzero(cells < 0)[0]
+                if len(off):
+                    d[off], cells[off] = tree.query(np.column_stack([x_c[off], y_c[off]]), workers=workers)
+                dist[i:i + step], cell_idx[i:i + step] = d, cells
             # cKDTree.query always returns the NEAREST cell regardless of how far
             # away it actually is -- a particle genuinely outside the mesh (e.g.
             # near Svalbard, well past Norkyst's real domain edge) would otherwise
@@ -5027,17 +5068,35 @@ def build_concentration_mesh_stack(
     # each block's particles in parts of rows, on CORES threads (more parts than threads: the
     # released particles can sit in a few of them)
     n_parts = max(1, min(4 * CORES, n_traj))
-    row_parts = [slice(n_traj * i // n_parts, n_traj * (i + 1) // n_parts) for i in range(n_parts)]
     pool = ThreadPoolExecutor(CORES)
 
-    def _by_rows(func, c0, c1):
-        return list(pool.map(lambda rows: func(c0, c1, rows), row_parts))
+    def _count(c0, c1, rows):
+        """particles present at each output time of c0:c1, and each row's first and last of them"""
+        finite = np.isfinite(lon[rows, c0:c1])
+        has = finite.any(axis=1)
+        first = np.where(has, c0 + finite.argmax(axis=1), n_cols)
+        last = np.where(has, c1 - 1 - finite[:, ::-1].argmax(axis=1), -1)
+        return finite.sum(axis=0), first, last
 
     # particles present per output time (not yet released / deactivated ones cost nothing):
-    # the work, for the memory estimate and an even progress
-    col_steps = np.concatenate([
-        sum(_by_rows(lambda a, b, rows: np.count_nonzero(np.isfinite(lon[rows, a:b]), axis=0), c0, c0 + max_cols))
-        for c0 in range(0, n_cols, max_cols)]) if n_cols else np.zeros(0, int)
+    # the work, for the memory estimate and an even progress; each particle's span of output times
+    row_parts = [slice(n_traj * i // n_parts, n_traj * (i + 1) // n_parts) for i in range(n_parts)]
+    row_first, row_last = np.full(n_traj, n_cols), np.full(n_traj, -1)
+    col_steps = []
+    for c0 in range(0, n_cols, max_cols):
+        counts = list(pool.map(lambda rows: _count(c0, c0 + max_cols, rows), row_parts))
+        col_steps.append(sum(c[0] for c in counts))
+        row_first = np.minimum(row_first, np.concatenate([c[1] for c in counts]))
+        row_last = np.maximum(row_last, np.concatenate([c[2] for c in counts]))
+    col_steps = np.concatenate(col_steps) if col_steps else np.zeros(0, int)
+
+    def _by_rows(func, c0, c1):
+        """func(c0, c1, rows) on the threads, for the particles present in c0:c1 only (the empty
+        slots of the others are not read)"""
+        rows = np.nonzero((row_first < c1) & (row_last >= c0))[0]
+        parts = [p for p in np.array_split(rows, n_parts) if len(p)] or [rows]
+        return list(pool.map(lambda r: func(c0, c1, r), parts))
+
     work_done = np.concatenate([[0], np.cumsum(col_steps)]) / max(int(col_steps.sum()), 1)
     n_steps = int(col_steps.sum())
     _lap("particles per output time")
@@ -5159,7 +5218,7 @@ def build_concentration_mesh_stack(
             c1 = min(c0 + max_cols, col_start[p1])
             _progress(0.2 + 0.75 * done, "adding up mass per cell")  # also where an abort stops it
             if native:  # in one part
-                parts = [_assign_block(c0, c1)]
+                parts = [_assign_block(c0, c1, np.nonzero((row_first < c1) & (row_last >= c0))[0])]
             else:
                 parts = _by_rows(lambda a, b, rows: _assign_block(a, b, rows, workers=1), c0, c1)
             cell_idx, z_f, mass_f, specie_f, col_f = (np.concatenate(a) for a in zip(*parts))
@@ -5273,6 +5332,7 @@ def build_concentration_mesh_stack(
             stats["cell_size_m"] = geo["cell_side"]
         _lap("writing")
         stats["timing"] = timing
+        stats["filled_slots"] = n_steps / max(n_traj * n_cols, 1)
     _progress(1.0, "done")
     return (geo["vertices"], geo["faces"], outs["water"], outs["sediment"], outs["total"],
             sea_mask, geo["edge_cropped"], period_centers, t_edges.values)
