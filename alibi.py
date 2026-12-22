@@ -7213,6 +7213,33 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
 
     north_btn.clicked.connect(lambda: _look_at(-np.asarray(cam.view_direction, dtype=float)))
 
+    def _turned(vec, axis, angle):
+        """vec turned by angle (radians) around the unit axis"""
+        return vec * np.cos(angle) + np.cross(axis, vec) * np.sin(angle) + axis * (axis @ vec) * (1 - np.cos(angle))
+
+    def _drag(viewer_, event):
+        """drag: the globe turns so the ground under the pointer follows it, at any zoom (napari's own turned
+        it as much per pixel zoomed in as out: far too fast zoomed in)"""
+        if not _in_3d():
+            return
+        last = np.asarray(event.pos, dtype=float)
+        yield
+        while event.type == "mouse_move":
+            pos = np.asarray(event.pos, dtype=float)
+            dx, dy = (pos - last) / (cam.zoom * r_disp)  # radians: a pixel is 1 / zoom display units
+            last = pos
+            v = np.asarray(cam.view_direction, dtype=float)
+            u = np.asarray(cam.up_direction, dtype=float)
+            right = np.cross(v, u)
+            v, u = _turned(v, u, dx), u  # sideways: around the screen's up
+            v, u = _turned(v, right, dy), _turned(u, right, dy)  # up and down: around the screen's right
+            cam.set_view_direction(tuple(v), tuple(u))
+            yield
+    viewer.mouse_drag_callbacks.append(_drag)
+    # napari turns its own drag back on with the selected layer: it would turn the globe too
+    cam.events.mouse_pan.connect(lambda event=None: setattr(cam, "mouse_pan", False)
+                                 if _in_3d() and cam.mouse_pan else None)
+
     def _fit():
         height, width = viewer.window._qt_viewer.canvas.size  # napari: (height, width)
         cam.center = (0.0, 0.0, 0.0)
@@ -7260,7 +7287,7 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
             if on:
                 if viewer.layers.selection.active is points_layer:
                     viewer.layers.selection.active = points3d
-                cam.mouse_pan = cam.mouse_zoom = True  # napari's own: drag rotates, the wheel zooms
+                cam.mouse_pan, cam.mouse_zoom = False, True  # drag: _drag; the wheel: napari's zoom
                 _fit()
                 if globe_view[0] is None:  # first time: looking at the particles' middle
                     rows = np.asarray(get_current_rows())
@@ -7283,6 +7310,7 @@ def _setup_globe(viewer, args, frames, mesh, points_layer, get_current_rows, get
                     if layer in viewer.layers:
                         layer.visible = True
                 hidden.clear()
+                cam.mouse_pan = True  # the map's drag
                 if left_view[0] is not None:
                     cam.center, cam.zoom = left_view[0]
             viewer.window._qt_viewer.dims.setVisible(False)  # no slider for the globe's axes
