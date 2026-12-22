@@ -2951,6 +2951,33 @@ def seafloor_coast_mesh(lon, lat, depth, index, edge: float = 0.05) -> tuple:
 # used.
 TOPAZ5_URL = _cfg("TOPAZ5_URL")
 
+def detail_land_relief(lon, lat, depth, index) -> tuple:
+    """The land of build_seafloor_surface's mesh (with_index's index) raised to ETOPO1's heights (every
+    1 arc-minute), for the 3D view's seafloor detail: (lon, lat, height, faces), height in m, the land
+    cells as seafloor_coast_mesh's (squares on the cells' corners), their corners next to its sea at 1 m"""
+    from scipy.interpolate import RegularGridInterpolator
+    _step, i, _j = index
+    ny = len(np.unique(i))
+    shape = (ny, np.size(i) // ny)
+    corners = [0.25 * (a[:-1, :-1] + a[1:, :-1] + a[:-1, 1:] + a[1:, 1:])
+               for a in (np.asarray(lon, dtype=np.float64).reshape(shape), np.asarray(lat, dtype=np.float64).reshape(shape))]
+    c_lon, c_lat = corners
+    land = np.asarray(depth).reshape(shape)[1:-1, 1:-1] == 0  # the inner cells, as seafloor_coast_mesh
+    sea_next = np.zeros(c_lon.shape, dtype=bool)
+    for corner_of in (np.s_[:-1, :-1], np.s_[:-1, 1:], np.s_[1:, 1:], np.s_[1:, :-1]):
+        sea_next[corner_of] |= ~land
+    e_lat, e_lon, altitude = _etopo_heights(np.floor(c_lat.min()), np.ceil(c_lat.max()),
+                                            np.floor(c_lon.min()), np.ceil(c_lon.max()), 1)
+    etopo = RegularGridInterpolator((e_lat, e_lon), np.clip(altitude.astype(np.float32), 0, None),
+                                    bounds_error=False, fill_value=0.0)
+    height = np.where(sea_next, 1.0, np.maximum(etopo(np.column_stack([c_lat.ravel(), c_lon.ravel()])), 1.0)
+                      .reshape(c_lon.shape))
+    idx = np.arange(c_lon.size).reshape(c_lon.shape)
+    tl, tr, br, bl = (idx[k][land] for k in (np.s_[:-1, :-1], np.s_[:-1, 1:], np.s_[1:, 1:], np.s_[1:, :-1]))
+    faces = np.concatenate([np.column_stack([tl, tr, br]), np.column_stack([tl, br, bl])]).astype(np.int32)
+    return c_lon.ravel(), c_lat.ravel(), height.ravel().astype(np.float32), faces
+
+
 # Static grid file written by skip/TOPAZ/download_topaz_thredds.py's local
 # mirror (same convention as skip_readers.py's TOPAZ_LOCAL_DIR). Preferred
 # over TOPAZ5_URL since the live THREDDS dataset has been seen 404ing.

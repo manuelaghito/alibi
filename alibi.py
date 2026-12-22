@@ -6425,7 +6425,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
             layers.append(layer)
         seafloor = seafloor_tiles[0]["layer"]
     relief_factor = 0.08  # land heights at 1/12.5 of the depth exaggeration: mountains stay hills
-    relief = None
+    relief, relief_mesh, detail_relief, relief_cut = None, None, [None], [False]
     if seafloor is not None and meshes.get("topaz_sea") is not None:
         o_lon, o_lat, o_depth, o_faces = meshes["topaz_sea"]
         o_row, o_col = to_display_xy(o_lon, o_lat, projection)
@@ -6445,6 +6445,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                                        name="land relief", colormap=terrain, shading="smooth",
                                        contrast_limits=(0, max(float(height.max()), 1.0)))
         layers.append(relief)
+        relief_mesh = tuple(np.asarray(a) for a in relief.data)  # all of it: the detail cuts its faces
     # beyond the box, under the coarse land around: ETOPO1's seafloor and the land relief on, coarser
     for key, name in (("sea_around", "seafloor (ETOPO1, around)"), ("relief_around", "land relief (around)")):
         base = seafloor if key == "sea_around" else relief
@@ -6575,6 +6576,12 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                 with viewer_io._NETCDF_LOCK:
                     d_lon, d_lat, d_depth, _faces, d_index = viewer_io.build_seafloor_surface(
                         bounds, max_vertices=DETAIL_CELLS_3D, with_index=True)
+                d_relief = None
+                if relief_mesh is not None and d_index[0] <= coarse_index[0]:
+                    try:
+                        d_relief = _detail_relief(d_lon, d_lat, d_depth, d_index)
+                    except Exception as err:
+                        log(f"3D: no land heights for the seafloor detail ({err})")
                 d_lon, d_lat, d_depth, d_faces, (d_step, d_i, d_j) = viewer_io.seafloor_coast_mesh(
                     d_lon, d_lat, d_depth, d_index)
                 if d_step > coarse_index[0] or (d_step == coarse_index[0] and coarse_is_coast):
@@ -6585,7 +6592,7 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                 d_depth, d_row, d_col, d_faces = _skirt(d_depth, d_row, d_col, d_faces, d_i, d_j, coarse_index,
                                                         coarse[2])
                 result.put((_seafloor_mesh(d_depth, d_row, d_col, d_faces, m_per_unit), d_step, d_i, d_j,
-                            len(d_lon), time.time() - started))
+                            len(d_lon), time.time() - started, d_relief))
             except (Exception, SystemExit) as err:
                 result.put(err)
         threading.Thread(target=work, daemon=True).start()
@@ -6609,20 +6616,54 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
                 detail_timer.start()
         QTimer.singleShot(100, poll)
 
-    def _show_detail(bounds, detail, d_step, d_i, d_j, n_points, made_s):
+    def _detail_relief(lon, lat, depth, index):
+        """the seafloor detail's land relief (a Surface's data), and the coarse relief's faces without those
+        within the detail's area (its land covered the fjords narrower than its triangles)"""
+        from scipy.spatial import cKDTree
+        r_lon, r_lat, height, faces = viewer_io.detail_land_relief(lon, lat, depth, index)
+        faces = clip_faces(r_lat, r_lon, faces, land_bounds, LAND_BOUNDS_MARGIN_DEG)
+        row, col = to_display_xy(r_lon, r_lat, projection)
+        # the coarse relief goes only well inside: near the edge it stays under this one's (no gap, no wall)
+        ny = len(np.unique(index[1]))
+        inner = np.s_[3:-3, 3:-3]
+        points = np.column_stack([a.reshape(ny, -1)[inner].ravel() for a in to_display_xy(lon, lat, projection)])
+        tree = cKDTree(points)
+        spacing = float(np.median(tree.query(points[::max(1, len(points) // 2000)], k=2)[0][:, 1]))
+        inside = tree.query(relief_mesh[0][:, 1:], distance_upper_bound=1.5 * spacing)[0] < np.inf
+        keep = relief_mesh[1][~inside[relief_mesh[1]].all(axis=1)]
+        return (np.column_stack([height / m_per_unit, row, col]), faces, height), keep
+
+    def _add_terrain(layer):
+        layers.append(layer)
+        active = viewer.layers.selection.active
+        viewer.add_layer(layer)
+        # an added layer becomes the active one: clicks then miss the particles, and napari's hover
+        # readout on a surface whose mesh is being replaced fails (IndexError in _get_value_3d)
+        viewer.layers.selection.active = active
+
+    def _show_detail(bounds, detail, d_step, d_i, d_j, n_points, made_s, d_relief):
         shown = time.time()
         _cut_tiles((d_i.min(), d_i.max(), d_j.min(), d_j.max()))
+        if d_relief is not None:
+            data, keep = d_relief
+            relief.data = (relief_mesh[0], keep, relief_mesh[2])
+            relief_cut[0] = True
+            if detail_relief[0] is None:
+                detail_relief[0] = napari.layers.Surface(data, name="land relief (detail)", colormap=relief.colormap,
+                                                         contrast_limits=tuple(relief.contrast_limits),
+                                                         shading="smooth", scale=relief.scale)
+                _add_terrain(detail_relief[0])
+                _terrain_first()
+                _points_on_top()
+            else:
+                detail_relief[0].data = data
+            detail_relief[0].visible = relief.visible
         if detail_layer[0] is None:
             detail_layer[0] = napari.layers.Surface(detail, name="seafloor (detail)", colormap=seafloor.colormap,
                                                     gamma=SEA_DEPTH_GAMMA,
                                                     contrast_limits=tuple(seafloor.contrast_limits),
                                                     shading="smooth", scale=seafloor.scale)
-            layers.append(detail_layer[0])
-            active = viewer.layers.selection.active
-            viewer.add_layer(detail_layer[0])
-            # an added layer becomes the active one: clicks then miss the particles, and napari's hover
-            # readout on a surface whose mesh is being replaced fails (IndexError in _get_value_3d)
-            viewer.layers.selection.active = active
+            _add_terrain(detail_layer[0])
             _terrain_first()
             _points_on_top()
         else:
@@ -6651,6 +6692,11 @@ def _setup_3d(viewer, args, frames, projection, land_bounds, points_layer, get_c
     def _detail_off():
         if detail_layer[0] is not None:
             detail_layer[0].visible = False
+        if detail_relief[0] is not None:
+            detail_relief[0].visible = False
+        if relief_cut[0]:
+            relief.data = relief_mesh
+            relief_cut[0] = False
         _cut_tiles()
         detail_state["bounds"] = detail_state["step"] = None
     # by itself 0.8 s after the view stops zooming, moving or tilting
