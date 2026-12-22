@@ -38,6 +38,7 @@ def test_same_maps_as_in_this_process(tmp_path):
     for a, b in zip(here, there):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
     assert isinstance(there[2], np.memmap) and there[2].filename == str(tmp_path / "there.water.npy")
+    assert stats.pop("timing") and here_stats.pop("timing")
     assert stats == here_stats and stats and calls["progress"] and calls["check"]
     stack, ready = calls["batch"][0]  # the period shown first, filled before the others
     assert ready.sum() == 1

@@ -5792,10 +5792,12 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                 what=" and ".join(missing))
             if advice:
                 raise MemoryError(advice + " (restart the viewer with them)")
+            started = time.time()
             for i, var in enumerate(("z", "mass", "specie")):
                 if progress is not None:
                     progress(0.1 * i / 3, f"loading {var}")
                 frames.ensure_loaded(var)
+            loading = time.time() - started
             stats = {}
             mass = frames.extra["mass"]
             if particle_filter is not None:
@@ -5822,6 +5824,8 @@ def _make_concentration_layers_mesh(viewer, ds, frames: viewer_io.PerFramePartic
                 on_batch=(None if partial is None else lambda out, so_far, visited, ready: partial(
                     {"out": out, "stats": so_far, "keep": visited.copy(), "ready": ready.copy()})),
             )
+            timing = {"loading z, mass, specie": loading, **stats.pop("timing", {})}
+            log("concentration panel: time per step: " + ", ".join(f"{k} {v:.1f} s" for k, v in timing.items()))
             return {"out": out, "stats": stats, "cache_path": path, "cached": False, "keep": _visited_cells(out[4]),
                     "particle_filter": particle_filter, "bounds": grid_bounds}
 

@@ -1069,10 +1069,25 @@ class FinitePositions:
     def parts(self):
         """(lon, lat) of the finite positions, a part at a time"""
         for i in range(0, len(self.lon), self.step):
-            x, y = self.lon[i:i + self.step], self.lat[i:i + self.step]
-            seen = np.isfinite(x) & np.isfinite(y)
-            if seen.any():
-                yield x[seen], y[seen]
+            part = self._part(i)
+            if part is not None:
+                yield part
+
+    def _part(self, i):
+        x, y = self.lon[i:i + self.step], self.lat[i:i + self.step]
+        seen = np.isfinite(x) & np.isfinite(y)
+        return (x[seen], y[seen]) if seen.any() else None
+
+    def map(self, func):
+        """func(lon, lat) of each part, on CORES threads, as they come"""
+        from concurrent.futures import ThreadPoolExecutor
+
+        def one(i):
+            part = self._part(i)
+            return None if part is None else func(*part)
+
+        with ThreadPoolExecutor(CORES) as pool:
+            yield from (r for r in pool.map(one, range(0, len(self.lon), self.step)) if r is not None)
 
 
 def first_positions(lon, lat) -> tuple:
@@ -4077,9 +4092,9 @@ def _auto_grid_arrays(bounds: tuple, res_m: float = None, visited=None, cells_ac
         sea_mask = on_map.copy()
         sea_mask[on_map] = ~land_at(lon_c, lat_c)
         if visited is not None:
-            for part in visited.parts():
-                vx, vy = transformer.transform(*part)
-                sea_mask |= (np.histogram2d(vy, vx, bins=(y_edges, x_edges))[0] > 0) & on_map
+            for seen in visited.map(lambda lon, lat: np.histogram2d(
+                    *transformer.transform(lon, lat)[::-1], bins=(y_edges, x_edges))[0] > 0):
+                sea_mask |= seen & on_map
         if not sea_mask.any() and visited is not None:  # e.g. a lake missing from GSHHG
             print("auto grid: the land mask has no sea here, not using it", flush=True)
             sea_mask[:] = True
@@ -4737,16 +4752,28 @@ def build_concentration_mesh_stack(
             progress(frac, text)
 
     _progress(0.0, "building the grid")
+    from concurrent.futures import ThreadPoolExecutor
     from scipy.spatial import cKDTree
+
+    timing = {}  # seconds per step, for the log
+    lap = [time.perf_counter()]
+
+    def _lap(name):
+        now = time.perf_counter()
+        timing[name] = timing.get(name, 0.0) + now - lap[0]
+        lap[0] = now
 
     if check is not None and grid in ("auto", "latlon") and res_m:
         _, x_edges, y_edges = _auto_grid_edges(bounds if bounds is not None else auto_grid_bounds(lon, lat), res_m,
                                                latlon=grid == "latlon")
         n_cells = (len(x_edges) - 1) * (len(y_edges) - 1)
+        _lap("grid extent")
         check(n_cells * AUTO_GRID_BYTES_PER_CELL, 0, n_cells, 0)  # 0 periods: the grid alone
+        lap[0] = time.perf_counter()
     geo, bounds = stack_mesh_geometry(lon, lat, bounds=bounds, margin_deg=margin_deg,
                                       edge_crop_cells=edge_crop_cells, grid=grid, res_m=res_m, source=source)
     n_quads = geo["n_quads"]
+    _lap("grid")
     _progress(0.0, f"grid of {n_quads:,} cells built")
     # norkyst's exact native pixel area; regular grids carry their own in geo.
     pixel_area = geo.get("pixel_area") if grid != "norkyst" else _norkyst_pixel_area()
@@ -4758,19 +4785,22 @@ def build_concentration_mesh_stack(
     times_1d_pd = pd.to_datetime(np.asarray(times_1d))
     notes = {"snapped": 0, "snap_cm": (np.inf, -np.inf), "edge_dropped": 0}
 
-    def _valid(c0, c1):
-        lon_b, lat_b, mass_b = lon[:, c0:c1], lat[:, c0:c1], mass[:, c0:c1]
+    def _valid(c0, c1, rows=slice(None)):
+        lon_b, lat_b, mass_b = lon[rows, c0:c1], lat[rows, c0:c1], mass[rows, c0:c1]
         valid = np.isfinite(lon_b) & np.isfinite(lat_b) & np.isfinite(mass_b) & (mass_b > 0)
         if bounds is not None:
             lat_min, lat_max, lon_min, lon_max = bounds
             valid &= (lat_b >= lat_min) & (lat_b <= lat_max) & (lon_b >= lon_min) & (lon_b <= lon_max)
         return lon_b, lat_b, mass_b, valid
 
-    def _assign_block(c0, c1):
-        """Particle-steps of output times c0:c1 that fall in a cell:
+    native = cell_assign == "native-index" and grid == "norkyst"
+    tree = None if native else cKDTree(geo["cell_xy"])
+
+    def _assign_block(c0, c1, rows=slice(None), workers=CORES):
+        """Particle-steps of output times c0:c1 (of rows) that fall in a cell:
         (cell_idx, z, mass, specie, output time index)"""
-        lon_b, lat_b, mass_b, valid = _valid(c0, c1)
-        z_b, sp_b = z[:, c0:c1], specie[:, c0:c1]
+        lon_b, lat_b, mass_b, valid = _valid(c0, c1, rows)
+        z_b, sp_b = z[rows, c0:c1], specie[rows, c0:c1]
         if not products:  # only what the maps add up (the cell search is the cost): the species asked
             # for, water within the depth bands, sediment at any depth
             sp_i = np.where(np.isfinite(sp_b), sp_b, -1).astype(int)
@@ -4788,7 +4818,7 @@ def build_concentration_mesh_stack(
         col_f = np.broadcast_to(np.arange(c0, c1), lon_b.shape)[valid]
         if lon_f.size == 0:
             return np.empty(0, dtype=np.intp), z_f, mass_f, specie_f, col_f
-        if cell_assign == "native-index" and grid == "norkyst":
+        if native:
             # Exact match to how OpenDrift's own readers resolve (lon,lat) ->
             # native grid index -- fit from the FULL native grid (same point
             # set skip's own shared interpolator uses), then offset into this
@@ -4947,14 +4977,13 @@ def build_concentration_mesh_stack(
                         lon_f[keep], lat_f[keep], z_f[keep], mass_f[keep], specie_f[keep], col_f[keep],
                     )
         else:
-            tree = cKDTree(geo["cell_xy"])
             n = len(lon_f)
             step = max(1_000_000, n // 20 + 1)
             dist = np.empty(n)
             cell_idx = np.empty(n, dtype=np.intp)
             for i in range(0, n, step):
                 x_c, y_c = geo["transformer"].transform(lon_f[i:i + step], lat_f[i:i + step])
-                dist[i:i + step], cell_idx[i:i + step] = tree.query(np.column_stack([x_c, y_c]), workers=CORES)
+                dist[i:i + step], cell_idx[i:i + step] = tree.query(np.column_stack([x_c, y_c]), workers=workers)
             # cKDTree.query always returns the NEAREST cell regardless of how far
             # away it actually is -- a particle genuinely outside the mesh (e.g.
             # near Svalbard, well past Norkyst's real domain edge) would otherwise
@@ -4995,17 +5024,29 @@ def build_concentration_mesh_stack(
     product_slots = sum(n_3d if spec[0] == "water_3d" else 1 for spec in products.values())
     n_z_block = n_z + -(-product_slots // nspecies)
     max_cols, max_periods = stack_block_sizes(n_traj, nspecies, n_z_block, n_quads)
+    # each block's particles in parts of rows, on CORES threads (more parts than threads: the
+    # released particles can sit in a few of them)
+    n_parts = max(1, min(4 * CORES, n_traj))
+    row_parts = [slice(n_traj * i // n_parts, n_traj * (i + 1) // n_parts) for i in range(n_parts)]
+    pool = ThreadPoolExecutor(CORES)
+
+    def _by_rows(func, c0, c1):
+        return list(pool.map(lambda rows: func(c0, c1, rows), row_parts))
+
     # particles present per output time (not yet released / deactivated ones cost nothing):
     # the work, for the memory estimate and an even progress
-    col_steps = np.concatenate([np.count_nonzero(np.isfinite(lon[:, c0:c0 + max_cols]), axis=0)
-                                for c0 in range(0, n_cols, max_cols)]) if n_cols else np.zeros(0, int)
+    col_steps = np.concatenate([
+        sum(_by_rows(lambda a, b, rows: np.count_nonzero(np.isfinite(lon[rows, a:b]), axis=0), c0, c0 + max_cols))
+        for c0 in range(0, n_cols, max_cols)]) if n_cols else np.zeros(0, int)
     work_done = np.concatenate([[0], np.cumsum(col_steps)]) / max(int(col_steps.sum()), 1)
     n_steps = int(col_steps.sum())
+    _lap("particles per output time")
 
     if check is not None:
         mem, disk = estimate_stack_bytes(n_steps, n_t, nspecies, n_z_block, n_quads, n_traj,
                                          on_disk=out_path is not None)
         check(mem, disk, n_quads, n_t)
+        lap[0] = time.perf_counter()
 
     # Top of the surface band: the highest particle (0 unless some are above it).
     # Taken over all particles in bounds, before the in-cell test.
@@ -5016,13 +5057,17 @@ def build_concentration_mesh_stack(
     if z_limits is not None:
         z_top, z_deep = z_limits
     elif need_top or need_deep:
-        for c0 in range(0, n_cols, max_cols):
-            _, _, _, valid = _valid(c0, c0 + max_cols)
-            z_b = z[:, c0:c0 + max_cols][valid]
+        def _z_range(c0, c1, rows):
+            _, _, _, valid = _valid(c0, c1, rows)
+            z_b = z[rows, c0:c1][valid]
             z_b = z_b[np.isfinite(z_b)]
-            if z_b.size:
-                z_top = max(z_top, float(z_b.max())) if need_top else z_top
-                z_deep = min(z_deep, float(z_b.min()))
+            return (float(z_b.max()), float(z_b.min())) if z_b.size else None
+
+        for c0 in range(0, n_cols, max_cols):
+            for z_range in filter(None, _by_rows(_z_range, c0, c0 + max_cols)):
+                z_top = max(z_top, z_range[0]) if need_top else z_top
+                z_deep = min(z_deep, z_range[1])
+    _lap("depth range")
     _progress(0.2, "assigning particles to cells")
     if depth_range is not None:
         top, bottom = depth_range
@@ -5105,6 +5150,7 @@ def build_concentration_mesh_stack(
     ready = np.zeros(n_t, dtype=bool)
     visited = np.zeros(n_quads, dtype=bool)
     done = 0.0
+    _lap("other")
     for i_batch, (p0, p1) in enumerate(batches):
         mass_grid = np.zeros((p1 - p0, nspecies, n_z, n_quads), dtype=np.float64)
         product_mass = {name: np.zeros((p1 - p0, n_3d, n_quads) if spec[0] == "water_3d" else (p1 - p0, n_quads))
@@ -5112,7 +5158,13 @@ def build_concentration_mesh_stack(
         for c0 in range(col_start[p0], col_start[p1], max_cols):
             c1 = min(c0 + max_cols, col_start[p1])
             _progress(0.2 + 0.75 * done, "adding up mass per cell")  # also where an abort stops it
-            cell_idx, z_f, mass_f, specie_f, col_f = _assign_block(c0, c1)
+            if native:  # in one part
+                parts = [_assign_block(c0, c1)]
+            else:
+                parts = _by_rows(lambda a, b, rows: _assign_block(a, b, rows, workers=1), c0, c1)
+            cell_idx, z_f, mass_f, specie_f, col_f = (np.concatenate(a) for a in zip(*parts))
+            del parts
+            _lap("positions and cell search")
             if products:
                 sp_f = np.clip(specie_f, 0, nspecies - 1)
                 used = np.ones(len(sp_f), dtype=bool) if species_mask is None else np.asarray(species_mask)[sp_f]
@@ -5154,6 +5206,7 @@ def build_concentration_mesh_stack(
                     mass_grid[:, sp, zi, :] += np.bincount(
                         t_idx[m] * n_quads + cell_idx[m], weights=mass_f[m], minlength=(p1 - p0) * n_quads,
                     ).reshape(p1 - p0, n_quads)
+            _lap("adding up mass per cell")
             done += work_done[c1] - work_done[c0]
             _progress(0.2 + 0.75 * done, "adding up mass per cell")
         _progress(0.2 + 0.75 * done, "concentration of the periods")
@@ -5194,6 +5247,8 @@ def build_concentration_mesh_stack(
             on_batch((geo["vertices"], geo["faces"], outs["water"], outs["sediment"], outs["total"],
                       sea_mask, geo["edge_cropped"], period_centers, t_edges.values),
                      {f"{k}_max": maxima[k] for k in names}, visited.copy(), ready.copy())
+        _lap("concentration of the periods")
+    pool.shutdown()
 
     if cell_assign != "native-index":
         print(f"  cell search ({cell_assign}) on {CORES} threads", flush=True)
@@ -5216,6 +5271,8 @@ def build_concentration_mesh_stack(
             stats["z_deep"] = z_deep
         if grid in ("auto", "latlon"):  # chosen here when res_m is None; latlon: in its x/y (DEG_M per degree)
             stats["cell_size_m"] = geo["cell_side"]
+        _lap("writing")
+        stats["timing"] = timing
     _progress(1.0, "done")
     return (geo["vertices"], geo["faces"], outs["water"], outs["sediment"], outs["total"],
             sea_mask, geo["edge_cropped"], period_centers, t_edges.values)
